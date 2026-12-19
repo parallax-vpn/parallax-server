@@ -415,11 +415,11 @@ pub fn BeadSolo(size: u32) -> Element {
     }
 }
 
-/// Pure-Dioxus 18px navigation/action icon (no custom web components or
+/// Pure-Dioxus 18px navigation/action glyph (no custom web components or
 /// vendored JS). Uses a soft fill tint when `active` is true and crisp 1.75px
 /// strokes otherwise.
 #[component]
-pub fn Kubai(name: &'static str, #[props(default)] active: bool) -> Element {
+pub fn NavGlyph(name: &'static str, #[props(default)] active: bool) -> Element {
     let fill = if active { "currentColor" } else { "none" };
     let fill_opacity = if active { "0.18" } else { "0" };
     rsx! {
@@ -468,14 +468,20 @@ pub fn Kubai(name: &'static str, #[props(default)] active: bool) -> Element {
                     }
                 },
                 "settings" => rsx! {
+                    // Geometric sliders glyph (original paths).
                     svg { width: "18", height: "18", view_box: "0 0 24 24", fill: "{fill}", fill_opacity: "{fill_opacity}", stroke: "currentColor", stroke_width: "1.75", stroke_linecap: "round", stroke_linejoin: "round",
-                        circle { cx: "12", cy: "12", r: "3" }
-                        path { d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z", fill: "none" }
+                        path { d: "M4 6h16M4 12h16M4 18h16", fill: "none" }
+                        circle { cx: "9", cy: "6", r: "2.2", fill: "var(--px-rail)" }
+                        circle { cx: "15", cy: "12", r: "2.2", fill: "var(--px-rail)" }
+                        circle { cx: "10", cy: "18", r: "2.2", fill: "var(--px-rail)" }
                     }
                 },
                 "log-out" => rsx! {
+                    // Doorway + exit arrow (original geometric paths).
                     svg { width: "18", height: "18", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.75", stroke_linecap: "round", stroke_linejoin: "round",
-                        path { d: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" }
+                        path { d: "M10 4H5.5A1.5 1.5 0 0 0 4 5.5v13A1.5 1.5 0 0 0 5.5 20H10" }
+                        path { d: "M10 12h10" }
+                        path { d: "M16 8l4 4-4 4" }
                     }
                 },
                 _ => rsx! {

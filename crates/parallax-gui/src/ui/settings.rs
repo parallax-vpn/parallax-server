@@ -202,7 +202,7 @@ pub fn SettingsPanel(
             role: if is_modal { "dialog" } else { "region" },
             "aria-modal": if is_modal { "true" } else { "false" },
             "aria-label": "Settings",
-            tabindex: if is_modal { "-1" } else { "" },
+            tabindex: is_modal.then_some("-1"),
             "data-detail": if in_detail { "true" } else { "false" },
             if let Some(on_dock) = on_dock {
                 button {
@@ -460,6 +460,8 @@ fn ChangePassword() -> Element {
     let mut busy = use_signal(|| false);
     let mut err = use_signal(|| Option::<String>::None);
     let mut done = use_signal(|| false);
+    #[cfg(feature = "web")]
+    let account_sync = try_use_context::<AccountSync>();
 
     let submit = move |ev: FormEvent| {
         ev.prevent_default();
@@ -482,7 +484,6 @@ fn ChangePassword() -> Element {
         }
         #[cfg(feature = "web")]
         {
-            let account_sync = try_use_context::<AccountSync>();
             let others = *sign_out_others.read();
             spawn(async move {
                 busy.set(true);

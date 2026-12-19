@@ -21,7 +21,7 @@ use super::components::{
 use super::grants::GrantsPanel;
 use super::icons::{
     BeadOutline, BeadSolo, IconBell, IconBookmark, IconClose, IconMaximize, IconMenu, IconMinimize,
-    IconPlus, IconSidebarToggle, IconSplitHorizontal, IconSplitVertical, Kubai, ParallaxMark,
+    IconPlus, IconSidebarToggle, IconSplitHorizontal, IconSplitVertical, NavGlyph, ParallaxMark,
     ParallaxWordmark,
 };
 use super::inspector::InspectorDrawer;
@@ -127,7 +127,7 @@ struct TabContextMenu {
     y: f64,
 }
 
-/// The Kubai line icon for a view (it acts out its object when its button is hovered).
+/// The navigation glyph for a view.
 /// The side of a split that a divider drag is about to close: the split, and whether it is the first side
 /// (left or top). Set while the divider is held near that edge; letting go there closes the side.
 #[derive(Clone, Copy, Debug)]
@@ -190,7 +190,7 @@ fn nav_icon_for(view: NavView, active: bool) -> Element {
         NavView::Logs => "activity",
         NavView::Settings => "settings",
     };
-    rsx! { Kubai { name, active } }
+    rsx! { NavGlyph { name, active } }
 }
 
 fn nav_tooltip(view: NavView) -> &'static str {
@@ -400,6 +400,8 @@ pub fn AppShell(
     let mut sessions_rev = use_signal(|| 0u32);
     #[cfg(feature = "web")]
     let mut modal_return_focus = use_signal(|| Option::<String>::None);
+    #[cfg(feature = "web")]
+    let mut last_active_tabs = use_signal(Vec::<TabId>::new);
 
     use_context_provider(|| super::settings::AccountSync {
         on_password_changed: Callback::new(move |()| {
@@ -407,7 +409,10 @@ pub fn AppShell(
             sessions_rev.set(next_rev);
             #[cfg(feature = "web")]
             {
+                let next_req = snap_req_seq.peek().wrapping_add(1);
+                snap_req_seq.set(next_req);
                 sse_guard.set(None);
+                live_connected.set(false);
                 last_sse_seq.set(0);
                 sse_reconnect_pending.set(false);
                 let next_gen = sse_reconnect_gen.peek().wrapping_add(1);
@@ -806,14 +811,19 @@ pub fn AppShell(
     };
 
     // Remember the arrangement of tabs and splits after every change and keep
-    // each pane's active tab scrolled into view.
+    // each pane's active tab scrolled into view only when active tabs change
+    // (avoiding unwanted page scrolling when selecting peers or filters).
     #[cfg(feature = "web")]
     use_effect(move || {
         let ws = workspace.read().clone();
         if *ws_restored.read() {
             crate::client::save_workspace(&ws);
         }
-        crate::client::scroll_active_tabs_into_view();
+        let active_ids = ws.active_tab_ids();
+        if *last_active_tabs.peek() != active_ids {
+            last_active_tabs.set(active_ids);
+            crate::client::scroll_active_tabs_into_view();
+        }
     });
 
     // Move focus into the Settings modal when opened and restore it on close.
@@ -1194,8 +1204,8 @@ pub fn AppShell(
                         {
                             peer_icons.set(icons);
                         }
-                        if path_view == NavView::Logs {
-                            fetch_logs(None);
+                        for filter in workspace.peek().visible_log_filters() {
+                            fetch_logs((!filter.is_empty()).then_some(filter));
                         }
                     }
                 }
@@ -1291,6 +1301,7 @@ pub fn AppShell(
         let mut logs_sig = logs_cache;
         let mut log_seqs_sig = log_filter_seqs;
         let mut icons_sig = peer_icons;
+        let mut gen_state = sse_reconnect_gen;
         let rt_state = runtime.clone();
         let on_state = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
             rt_state.in_scope(scope, || {
@@ -1356,15 +1367,38 @@ pub fn AppShell(
                             }
                         }
                         Err(e) if e.status == 401 => {
-                            sse_sig.set(None);
-                            live_state.set(false);
-                            snap_sig.set(None);
-                            icons_sig.write().clear();
-                            if let Ok(st) =
-                                crate::client::get_json::<AuthStatus>("/api/auth/status").await
-                            {
-                                auth_sig.set(Some(st));
+                            if *snap_seq_sig.peek() != req_id {
+                                return;
+                            }
+                            // Re-check auth status before clearing state so an in-flight
+                            // request from before password rotation doesn't unmount the UI.
+                            let status =
+                                crate::client::get_json::<AuthStatus>("/api/auth/status").await;
+                            if *snap_seq_sig.peek() != req_id {
+                                return;
+                            }
+                            if let Ok(st) = status {
+                                if st.authenticated {
+                                    seq_sig.set(0);
+                                    live_state.set(false);
+                                    auth_sig.set(Some(st));
+                                    sse_sig.set(None);
+                                    let next = gen_state.peek().wrapping_add(1);
+                                    gen_state.set(next);
+                                } else {
+                                    seq_sig.set(0);
+                                    sse_sig.set(None);
+                                    live_state.set(false);
+                                    snap_sig.set(None);
+                                    icons_sig.write().clear();
+                                    auth_sig.set(Some(st));
+                                }
                             } else {
+                                seq_sig.set(0);
+                                sse_sig.set(None);
+                                live_state.set(false);
+                                snap_sig.set(None);
+                                icons_sig.write().clear();
                                 let fallback = auth_sig.peek().clone();
                                 if let Some(mut cur) = fallback {
                                     cur.authenticated = false;
@@ -1384,18 +1418,24 @@ pub fn AppShell(
         let mut snap_exp = snapshot;
         let mut icons_exp = peer_icons;
         let mut sse_exp = sse_guard;
+        let mut seq_exp = last_sse_seq;
         let mut live_exp = live_connected;
         let mut gen_exp = sse_reconnect_gen;
         let rt_exp = runtime;
         let on_expired = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             rt_exp.in_scope(scope, || {
+                let my_gen = *gen_exp.peek();
                 sse_exp.set(None);
+                seq_exp.set(0);
                 live_exp.set(false);
                 // Keep snapshot mounted while checking status so a session rotation
                 // in this browser doesn't blank the UI or close Settings.
                 spawn(async move {
-                    if let Ok(st) = crate::client::get_json::<AuthStatus>("/api/auth/status").await
-                    {
+                    let status = crate::client::get_json::<AuthStatus>("/api/auth/status").await;
+                    if *gen_exp.peek() != my_gen {
+                        return;
+                    }
+                    if let Ok(st) = status {
                         if st.authenticated {
                             auth_exp.set(Some(st));
                             let next = gen_exp.peek().wrapping_add(1);
@@ -1626,9 +1666,9 @@ pub fn AppShell(
             };
 
             let status_cls = if is_expanded {
-                "px-tip px-rail-btn relative h-11 w-full pl-[3px] pr-2.5 gap-2 rounded-lg border border-transparent hover:bg-px-hover flex items-center overflow-hidden text-left cursor-pointer shrink-0"
+                "px-rail-btn relative h-11 w-full pl-[3px] pr-2.5 gap-2 rounded-lg border border-transparent hover:bg-px-hover flex items-center overflow-hidden text-left cursor-pointer shrink-0"
             } else {
-                "px-tip px-rail-btn relative h-11 w-9 pl-[3px] pr-2.5 gap-2 rounded-lg border border-transparent hover:bg-px-hover flex items-center overflow-hidden text-left cursor-pointer shrink-0"
+                "px-rail-btn relative h-11 w-9 pl-[3px] pr-2.5 gap-2 rounded-lg border border-transparent hover:bg-px-hover flex items-center overflow-hidden text-left cursor-pointer shrink-0"
             };
             let status_word = if *live_connected.read() {
                 "Live"
@@ -1855,7 +1895,7 @@ pub fn AppShell(
                     // on desktop the sidebar holds the toggle/wordmark and each pane holds its own tab strip.
                     header {
                         class: "px-drawer-page md:hidden sticky top-0 z-20 min-h-11 pt-safe px-3 bg-px-surface border-b border-px-border flex items-center justify-between gap-2 shrink-0 select-none",
-                        inert: is_settings_open || is_more_open,
+                        inert: (is_settings_open || is_more_open).then_some(""),
                         div { class: "flex items-center gap-1.5 min-w-0 flex-1 self-stretch",
                             button {
                                 r#type: "button",
@@ -1929,7 +1969,7 @@ pub fn AppShell(
                     // Below top bar: desktop sidebar + workspace + on-demand inspector
                     div {
                         class: "px-drawer-page flex-1 min-h-0 flex",
-                        inert: is_settings_open || is_more_open,
+                        inert: (is_settings_open || is_more_open).then_some(""),
                         // Desktop expandable icon rail
                         nav {
                             class: "{rail_cls} {rail_drag_cls}",
@@ -2026,10 +2066,7 @@ pub fn AppShell(
                                     let mut ws = layout.workspace;
                                     ws.normalize();
                                     let v = ws.active_view();
-                                    let active_log_filter = ws
-                                        .active_tab()
-                                        .filter(|t| t.view == NavView::Logs)
-                                        .map(|t| t.log_peer_filter.clone());
+                                    let log_filters = ws.visible_log_filters();
                                     saved_tabbed_workspace.set(None);
                                     {
                                         let mut zp = zoomed_pane;
@@ -2040,7 +2077,7 @@ pub fn AppShell(
                                     active_layout_name.set(Some(loaded_name));
                                     layouts_open.set(false);
                                     sync_url(v);
-                                    if let Some(f) = active_log_filter {
+                                    for f in log_filters {
                                         fetch_logs((!f.is_empty()).then_some(f));
                                     }
                                 },
@@ -2125,7 +2162,7 @@ pub fn AppShell(
                                     active: false,
                                     expanded: is_expanded,
                                     onclick: do_logout,
-                                    Kubai { name: "log-out" }
+                                    NavGlyph { name: "log-out" }
                                 }
                             }
                         }
@@ -2634,7 +2671,7 @@ fn SplitNodeView(
                     div {
                         class: "{half_cls}",
                         style: "{first_style}",
-                        inert: zoom_side == Some(false),
+                        inert: (zoom_side == Some(false)).then_some(""),
                         if closing_side == Some(true) {
                             SplitCloseOverlay {}
                         }
@@ -2724,7 +2761,7 @@ fn SplitNodeView(
                     div {
                         class: "{half_cls}",
                         style: "{second_style}",
-                        inert: zoom_side == Some(true),
+                        inert: (zoom_side == Some(true)).then_some(""),
                         if closing_side == Some(false) {
                             SplitCloseOverlay {}
                         }
@@ -3315,7 +3352,7 @@ fn SheetSignOut(on_logout: EventHandler<MouseEvent>) -> Element {
                 }
             },
             span { class: "flex items-center justify-center shrink-0",
-                Kubai { name: "log-out" }
+                NavGlyph { name: "log-out" }
             }
             span { class: "truncate", "{label}" }
         }
@@ -3343,7 +3380,7 @@ fn MobileNavDrawer(
             role: "dialog",
             "aria-label": "Navigation menu",
             "aria-hidden": if open { "false" } else { "true" },
-            inert: !open,
+            inert: (!open).then_some(""),
             if open {
                 div { class: "px-drawer-catch", onclick: move |_| on_close.call(()) }
             }

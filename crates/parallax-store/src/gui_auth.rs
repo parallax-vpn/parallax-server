@@ -21,8 +21,12 @@ use crate::{Error, Result, Store, BUSY_TIMEOUT};
 pub const ADMIN_USER: &str = "admin";
 /// Minimum accepted password length (in Unicode scalar values).
 pub const MIN_PASSWORD_LEN: usize = 8;
-/// Maximum accepted password length (guards Argon2 against oversized inputs).
+/// Maximum accepted length for newly set passwords.
 pub const MAX_PASSWORD_LEN: usize = 1024;
+/// Upper bound enforced during verification so legacy passwords longer than
+/// `MAX_PASSWORD_LEN` can still sign in and rotate while preventing oversized
+/// Argon2 inputs.
+pub const MAX_VERIFY_PASSWORD_LEN: usize = 8192;
 /// Default session lifetime (7 days, in seconds).
 pub const SESSION_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 
@@ -151,7 +155,7 @@ pub fn validate_password_hash(phc: &str) -> Result<()> {
 
 /// Verify `password` against an Argon2id PHC string in constant time.
 pub fn verify_password(password: &Secret, phc: &str) -> bool {
-    if password.expose().chars().count() > MAX_PASSWORD_LEN {
+    if password.expose().chars().count() > MAX_VERIFY_PASSWORD_LEN {
         return false;
     }
     let Ok(parsed) = PasswordHash::new(phc) else {
@@ -750,7 +754,7 @@ mod tests {
         assert!(verify_password(&pw, &hash));
         assert!(!verify_password(&Secret::new("wrong-password"), &hash));
         assert!(!verify_password(
-            &Secret::new("a".repeat(MAX_PASSWORD_LEN + 1)),
+            &Secret::new("a".repeat(MAX_VERIFY_PASSWORD_LEN + 1)),
             &hash
         ));
 

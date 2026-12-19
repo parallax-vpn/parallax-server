@@ -110,7 +110,7 @@ echo "==> Compiling Tailwind CSS ($TAILWIND_VERSION) -> $DIST/app.css"
 
 echo "==> Building parallax-gui-web (wasm32-unknown-unknown, release)"
 cargo build --manifest-path "$ROOT/Cargo.toml" \
-    --release --target wasm32-unknown-unknown -p parallax-gui-web
+    --locked --release --target wasm32-unknown-unknown -p parallax-gui-web
 
 WASM_IN="$ROOT/target/wasm32-unknown-unknown/release/parallax_gui_web.wasm"
 echo "==> Running wasm-bindgen ($WASM_BINDGEN_VERSION) -> $DIST/"

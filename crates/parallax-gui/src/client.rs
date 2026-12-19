@@ -426,7 +426,8 @@ pub fn load_saved_layouts() -> Vec<crate::ui::workspace::SavedLayout> {
     };
     let mut layouts = match serde_json::from_str::<StoredLayouts>(&raw) {
         Ok(env) if env.v == LAYOUTS_VERSION => env.layouts,
-        _ => {
+        Ok(_) => return Vec::new(),
+        Err(_) => {
             serde_json::from_str::<Vec<crate::ui::workspace::SavedLayout>>(&raw).unwrap_or_default()
         }
     };

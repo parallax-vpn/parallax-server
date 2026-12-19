@@ -12,7 +12,8 @@ use axum::Json;
 use parallax_core::secret::Secret;
 use parallax_store::gui_auth::{
     hash_password, validate_password_length, verify_password, PasswordChange,
-    PasswordChangeOutcome, SessionRevokeOutcome, ADMIN_USER, MAX_PASSWORD_LEN, SESSION_TTL_SECS,
+    PasswordChangeOutcome, SessionRevokeOutcome, ADMIN_USER, MAX_VERIFY_PASSWORD_LEN,
+    SESSION_TTL_SECS,
 };
 
 use crate::types::{
@@ -231,7 +232,7 @@ pub(crate) async fn api_auth_login(
     };
 
     let pw = Secret::new(body.password);
-    if pw.expose().chars().count() > MAX_PASSWORD_LEN {
+    if pw.expose().chars().count() > MAX_VERIFY_PASSWORD_LEN {
         if let Ok(mut throttle) = state.login_throttle.lock() {
             throttle.record_failure(Instant::now());
         }
@@ -332,7 +333,7 @@ pub(crate) async fn api_auth_password(
         return json_error(StatusCode::BAD_REQUEST, e.to_string());
     }
     let current = Secret::new(body.current_password);
-    if current.expose().chars().count() > MAX_PASSWORD_LEN {
+    if current.expose().chars().count() > MAX_VERIFY_PASSWORD_LEN {
         if let Ok(mut throttle) = state.login_throttle.lock() {
             throttle.record_failure(Instant::now());
         }

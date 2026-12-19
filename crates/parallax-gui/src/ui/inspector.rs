@@ -26,9 +26,9 @@ pub fn InspectorDrawer(
     // hooks first: the early returns below must not change their order
     #[allow(unused_mut)]
     let mut icons = use_context::<Signal<crate::types::PeerIcons>>();
-    let mut picking = use_signal(|| false);
+    let mut picking_for = use_signal(|| Option::<String>::None);
     #[allow(unused_mut)]
-    let mut icon_err = use_signal(|| Option::<String>::None);
+    let mut icon_err = use_signal(|| Option::<(String, String)>::None);
     let target_peer_name = selected_node
         .as_deref()
         .and_then(|id| id.strip_prefix("peer:"))
@@ -189,6 +189,12 @@ pub fn InspectorDrawer(
     };
 
     let icon_peer = p.name.clone();
+    let toggle_peer = p.name.clone();
+    let is_picking = picking_for.read().as_deref() == Some(p.name.as_str());
+    let peer_icon_err = icon_err
+        .read()
+        .as_ref()
+        .and_then(|(peer, msg)| (peer == &p.name).then(|| msg.clone()));
     let current_icon = icons.read().get(&p.name).cloned();
     let chosen_key = current_icon
         .clone()
@@ -207,12 +213,19 @@ pub fn InspectorDrawer(
                     r#type: "button",
                     class: "px-device-btn",
                     "aria-label": "{icon_label}",
-                    "aria-expanded": if *picking.read() { "true" } else { "false" },
-                    onclick: move |_| { let open = *picking.read(); picking.set(!open); },
+                    "aria-expanded": if is_picking { "true" } else { "false" },
+                    onclick: move |_| {
+                        let next = if picking_for.peek().as_deref() == Some(toggle_peer.as_str()) {
+                            None
+                        } else {
+                            Some(toggle_peer.clone())
+                        };
+                        picking_for.set(next);
+                    },
                     super::components::DeviceIcon { icon: current_icon.clone() }
                 }
             },
-            if *picking.read() {
+            if is_picking {
                 div { class: "px-device-grid", role: "group", "aria-label": "Device icon",
                     for (key , name , svg) in super::device_icons::DEVICE_ICONS {
                         button {
@@ -224,15 +237,16 @@ pub fn InspectorDrawer(
                             onclick: {
                                 let peer = icon_peer.clone();
                                 move |_| {
-                                    picking.set(false);
+                                    picking_for.set(None);
                                     let peer = peer.clone();
                                     #[cfg(feature = "web")]
                                     spawn(async move {
                                         icon_err.set(None);
+                                        let err_peer = peer.clone();
                                         let body = crate::types::PeerIconRequest { peer, icon: Some(key.to_string()) };
                                         match crate::client::post_json::<_, crate::types::PeerIcons>("/api/peer-icons", &body).await {
                                             Ok(all) => icons.set(all),
-                                            Err(e) => icon_err.set(Some(e.message)),
+                                            Err(e) => icon_err.set(Some((err_peer, e.message))),
                                         }
                                     });
                                     #[cfg(not(feature = "web"))]
@@ -247,10 +261,10 @@ pub fn InspectorDrawer(
                     }
                 }
             }
-            if let Some(msg) = icon_err.read().as_ref() {
+            if let Some(msg) = peer_icon_err {
                 super::components::InlineAlert {
                     kind: super::components::AlertKind::Error,
-                    message: msg.clone(),
+                    message: msg,
                 }
             }
             // What can this peer reach?

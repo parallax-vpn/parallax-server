@@ -359,6 +359,20 @@ impl SplitNode {
             }
         }
     }
+
+    fn collect_active_tab_ids(&self, out: &mut Vec<TabId>) {
+        match self {
+            SplitNode::Leaf(p) => {
+                if let Some(tab) = p.active() {
+                    out.push(tab.id);
+                }
+            }
+            SplitNode::Split { first, second, .. } => {
+                first.collect_active_tab_ids(out);
+                second.collect_active_tab_ids(out);
+            }
+        }
+    }
 }
 
 /// Complete workspace layout state.
@@ -402,6 +416,13 @@ impl WorkspaceState {
     pub fn visible_log_filters(&self) -> Vec<String> {
         let mut out = Vec::new();
         self.root.collect_visible_log_filters(&mut out);
+        out
+    }
+
+    /// Active tab id in each visible pane, in reading order.
+    pub fn active_tab_ids(&self) -> Vec<TabId> {
+        let mut out = Vec::new();
+        self.root.collect_active_tab_ids(&mut out);
         out
     }
 
