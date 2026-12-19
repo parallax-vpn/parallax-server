@@ -76,6 +76,22 @@ impl Drop for SseGuard {
     }
 }
 
+#[cfg(feature = "web")]
+struct MediaQueryGuard {
+    query: web_sys::MediaQueryList,
+    closure: EventClosure,
+}
+
+#[cfg(feature = "web")]
+impl Drop for MediaQueryGuard {
+    fn drop(&mut self) {
+        use wasm_bindgen::JsCast;
+        let _ = self
+            .query
+            .remove_event_listener_with_callback("change", self.closure.as_ref().unchecked_ref());
+    }
+}
+
 /// Severity for top-bar notification bell items. Ordered from lowest to highest
 /// so `.max()` selects the indicator dot color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -367,15 +383,39 @@ pub fn AppShell(
     #[cfg(feature = "web")]
     let mut resize_guard = use_signal(|| Option::<WindowEventGuard>::None);
     #[cfg(feature = "web")]
+    let mut theme_query_guard = use_signal(|| Option::<MediaQueryGuard>::None);
+    #[cfg(feature = "web")]
     let mut sse_guard = use_signal(|| Option::<SseGuard>::None);
     #[cfg(feature = "web")]
     let mut last_sse_seq = use_signal(|| 0u64);
     #[cfg(feature = "web")]
     let mut snap_req_seq = use_signal(|| 0u64);
     #[cfg(feature = "web")]
-    let sse_reconnect_gen = use_signal(|| 0u64);
+    let mut sse_reconnect_gen = use_signal(|| 0u64);
     #[cfg(feature = "web")]
     let mut sse_reconnect_pending = use_signal(|| false);
+    #[allow(unused_mut)]
+    let mut log_filter_seqs = use_signal(std::collections::HashMap::<String, u64>::new);
+    #[allow(unused_mut)]
+    let mut sessions_rev = use_signal(|| 0u32);
+    #[cfg(feature = "web")]
+    let mut modal_return_focus = use_signal(|| Option::<String>::None);
+
+    use_context_provider(|| super::settings::AccountSync {
+        on_password_changed: Callback::new(move |()| {
+            let next_rev = sessions_rev.peek().wrapping_add(1);
+            sessions_rev.set(next_rev);
+            #[cfg(feature = "web")]
+            {
+                sse_guard.set(None);
+                last_sse_seq.set(0);
+                sse_reconnect_pending.set(false);
+                let next_gen = sse_reconnect_gen.peek().wrapping_add(1);
+                sse_reconnect_gen.set(next_gen);
+            }
+        }),
+        sessions_rev,
+    });
 
     #[allow(unused_variables)]
     let push_toast = move |kind: AlertKind, message: String| {
@@ -400,6 +440,14 @@ pub fn AppShell(
         let target = peer_name.unwrap_or_default();
         let next_seq = (*log_req_seq.read()).wrapping_add(1);
         log_req_seq.set(next_seq);
+        let mut log_filter_seqs = log_filter_seqs;
+        let filter_seq = log_filter_seqs
+            .peek()
+            .get(&target)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        log_filter_seqs.write().insert(target.clone(), filter_seq);
         #[cfg(feature = "web")]
         {
             let mut error_banner = error_banner;
@@ -416,7 +464,9 @@ pub fn AppShell(
                 };
                 match crate::client::get_json::<LogsResponse>(&url).await {
                     Ok(res) => {
-                        logs_cache.write().insert(target, res);
+                        if log_filter_seqs.peek().get(&target).copied() == Some(filter_seq) {
+                            logs_cache.write().insert(target, res);
+                        }
                     }
                     Err(e) => {
                         error_banner.set(Some(e.message));
@@ -429,7 +479,7 @@ pub fn AppShell(
         }
         #[cfg(not(feature = "web"))]
         {
-            let _ = (&mut logs_cache, target);
+            let _ = (&mut logs_cache, target, filter_seq);
         }
     };
 
@@ -712,14 +762,22 @@ pub fn AppShell(
         let mut light_mode = light_mode;
         light_mode.set(next);
         #[cfg(feature = "web")]
-        crate::client::apply_theme_class(next);
+        crate::client::sync_theme_dom(next);
     };
 
     let set_sidebar_expanded = move |next: bool| {
         let mut sidebar_expanded = sidebar_expanded;
+        let prev = *sidebar_expanded.peek();
         sidebar_expanded.set(next);
         #[cfg(feature = "web")]
-        crate::client::save_sidebar_expanded(next);
+        {
+            crate::client::save_sidebar_expanded(next);
+            if prev != next {
+                crate::client::trigger_sidebar_slide(next);
+            }
+        }
+        #[cfg(not(feature = "web"))]
+        let _ = prev;
     };
 
     let set_sidebar_auto_expand = move |next: SidebarAutoExpandConfig| {
@@ -747,12 +805,28 @@ pub fn AppShell(
         let _ = &mut sidebar_expanded;
     };
 
-    // Remember the arrangement of tabs and splits after every change.
+    // Remember the arrangement of tabs and splits after every change and keep
+    // each pane's active tab scrolled into view.
     #[cfg(feature = "web")]
     use_effect(move || {
         let ws = workspace.read().clone();
         if *ws_restored.read() {
             crate::client::save_workspace(&ws);
+        }
+        crate::client::scroll_active_tabs_into_view();
+    });
+
+    // Move focus into the Settings modal when opened and restore it on close.
+    #[cfg(feature = "web")]
+    use_effect(move || {
+        let open = *settings_open.read();
+        if open {
+            if modal_return_focus.peek().is_none() {
+                modal_return_focus.set(crate::client::active_element_id());
+            }
+            crate::client::focus_selector(".px-settings[role='dialog']");
+        } else if let Some(prev_id) = modal_return_focus.write().take() {
+            crate::client::focus_element_by_id(&prev_id);
         }
     });
 
@@ -835,6 +909,7 @@ pub fn AppShell(
                                 }
                                 return;
                             }
+                            settings_cb.set(false);
                             let tabbed = *tabbed_mode.peek();
                             ws_cb.write().show_view(view, tabbed);
                             crate::client::set_document_title(&format!(
@@ -842,7 +917,12 @@ pub fn AppShell(
                                 view.title()
                             ));
                             if view == NavView::Logs {
-                                fetch_logs(None);
+                                let filter = ws_cb
+                                    .peek()
+                                    .active_tab()
+                                    .map(|t| t.log_peer_filter.clone())
+                                    .unwrap_or_default();
+                                fetch_logs((!filter.is_empty()).then_some(filter));
                             }
                         });
                     });
@@ -853,6 +933,34 @@ pub fn AppShell(
                     event: "popstate",
                     closure,
                 }));
+            }
+
+            // Keep Rust's `light_mode` signal in sync with OS theme changes when
+            // the user is in System mode.
+            if theme_query_guard.peek().is_none() {
+                if let Ok(Some(mql)) = window.match_media("(prefers-color-scheme: light)") {
+                    let mut light_cb = light_mode;
+                    let mql_cb = mql.clone();
+                    let rt_theme = runtime.clone();
+                    let closure =
+                        Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                            rt_theme.in_scope(scope, || {
+                                if crate::client::load_theme_mode() == "system" {
+                                    let is_light = mql_cb.matches();
+                                    light_cb.set(is_light);
+                                    crate::client::sync_theme_dom(is_light);
+                                }
+                            });
+                        });
+                    let _ = mql.add_event_listener_with_callback(
+                        "change",
+                        closure.as_ref().unchecked_ref(),
+                    );
+                    theme_query_guard.set(Some(MediaQueryGuard {
+                        query: mql,
+                        closure,
+                    }));
+                }
             }
 
             if keydown_guard.peek().is_none() {
@@ -1181,6 +1289,8 @@ pub fn AppShell(
         let mut live_state = live_connected;
         let ws_sig = workspace;
         let mut logs_sig = logs_cache;
+        let mut log_seqs_sig = log_filter_seqs;
+        let mut icons_sig = peer_icons;
         let rt_state = runtime.clone();
         let on_state = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
             rt_state.in_scope(scope, || {
@@ -1213,12 +1323,22 @@ pub fn AppShell(
                                 return;
                             }
                             snap_sig.set(Some(fresh));
-                            let active_log_filter = ws_sig
-                                .peek()
-                                .active_tab()
-                                .filter(|t| t.view == NavView::Logs)
-                                .map(|t| t.log_peer_filter.clone());
-                            if let Some(peer) = active_log_filter {
+                            if let Ok(fresh_icons) = crate::client::get_json::<
+                                crate::types::PeerIcons,
+                            >("/api/peer-icons")
+                            .await
+                            {
+                                icons_sig.set(fresh_icons);
+                            }
+                            let filters = ws_sig.peek().visible_log_filters();
+                            for peer in filters {
+                                let fseq = log_seqs_sig
+                                    .peek()
+                                    .get(&peer)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .wrapping_add(1);
+                                log_seqs_sig.write().insert(peer.clone(), fseq);
                                 let url = if peer.is_empty() {
                                     "/api/logs?limit=100".to_string()
                                 } else {
@@ -1229,7 +1349,9 @@ pub fn AppShell(
                                 };
                                 if let Ok(res) = crate::client::get_json::<LogsResponse>(&url).await
                                 {
-                                    logs_sig.write().insert(peer, res);
+                                    if log_seqs_sig.peek().get(&peer).copied() == Some(fseq) {
+                                        logs_sig.write().insert(peer, res);
+                                    }
                                 }
                             }
                         }
@@ -1237,6 +1359,7 @@ pub fn AppShell(
                             sse_sig.set(None);
                             live_state.set(false);
                             snap_sig.set(None);
+                            icons_sig.write().clear();
                             if let Ok(st) =
                                 crate::client::get_json::<AuthStatus>("/api/auth/status").await
                             {
@@ -1259,19 +1382,32 @@ pub fn AppShell(
 
         let mut auth_exp = auth;
         let mut snap_exp = snapshot;
+        let mut icons_exp = peer_icons;
         let mut sse_exp = sse_guard;
         let mut live_exp = live_connected;
+        let mut gen_exp = sse_reconnect_gen;
         let rt_exp = runtime;
         let on_expired = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             rt_exp.in_scope(scope, || {
                 sse_exp.set(None);
                 live_exp.set(false);
-                snap_exp.set(None);
+                // Keep snapshot mounted while checking status so a session rotation
+                // in this browser doesn't blank the UI or close Settings.
                 spawn(async move {
                     if let Ok(st) = crate::client::get_json::<AuthStatus>("/api/auth/status").await
                     {
-                        auth_exp.set(Some(st));
+                        if st.authenticated {
+                            auth_exp.set(Some(st));
+                            let next = gen_exp.peek().wrapping_add(1);
+                            gen_exp.set(next);
+                        } else {
+                            snap_exp.set(None);
+                            icons_exp.write().clear();
+                            auth_exp.set(Some(st));
+                        }
                     } else {
+                        snap_exp.set(None);
+                        icons_exp.write().clear();
                         let fallback = auth_exp.peek().clone();
                         if let Some(mut cur) = fallback {
                             cur.authenticated = false;
@@ -1346,6 +1482,15 @@ pub fn AppShell(
                                     }
                                 }
                                 Err(e) => error_banner.set(Some(e.message)),
+                            }
+                            if let Ok(icons) =
+                                crate::client::get_json::<crate::types::PeerIcons>("/api/peer-icons")
+                                    .await
+                            {
+                                peer_icons.set(icons);
+                            }
+                            for filter in workspace.peek().visible_log_filters() {
+                                fetch_logs((!filter.is_empty()).then_some(filter));
                             }
                         });
                     }
@@ -1464,6 +1609,7 @@ pub fn AppShell(
                     sse_reconnect_pending.set(false);
                     let _ = crate::client::post_empty("/api/auth/logout").await;
                     snapshot.set(None);
+                    peer_icons.write().clear();
                     logs_cache.write().clear();
                     if let Ok(st) = crate::client::get_json::<AuthStatus>("/api/auth/status").await
                     {
@@ -1707,7 +1853,9 @@ pub fn AppShell(
                 div { class: if is_more_open { "px-drawer-root px-drawer-open min-h-[100dvh] md:h-[100dvh] md:overflow-hidden bg-px-canvas md:bg-px-rail text-px-ink flex flex-col" } else { "px-drawer-root min-h-[100dvh] md:h-[100dvh] md:overflow-hidden bg-px-canvas md:bg-px-rail text-px-ink flex flex-col" },
                     // Compact top bar on phone only (hamburger menu + title + status/bell);
                     // on desktop the sidebar holds the toggle/wordmark and each pane holds its own tab strip.
-                    header { class: "px-drawer-page md:hidden sticky top-0 z-20 min-h-11 pt-safe px-3 bg-px-surface border-b border-px-border flex items-center justify-between gap-2 shrink-0 select-none",
+                    header {
+                        class: "px-drawer-page md:hidden sticky top-0 z-20 min-h-11 pt-safe px-3 bg-px-surface border-b border-px-border flex items-center justify-between gap-2 shrink-0 select-none",
+                        inert: is_settings_open || is_more_open,
                         div { class: "flex items-center gap-1.5 min-w-0 flex-1 self-stretch",
                             button {
                                 r#type: "button",
@@ -1779,7 +1927,9 @@ pub fn AppShell(
                     }
 
                     // Below top bar: desktop sidebar + workspace + on-demand inspector
-                    div { class: "px-drawer-page flex-1 min-h-0 flex",
+                    div {
+                        class: "px-drawer-page flex-1 min-h-0 flex",
+                        inert: is_settings_open || is_more_open,
                         // Desktop expandable icon rail
                         nav {
                             class: "{rail_cls} {rail_drag_cls}",
@@ -1910,7 +2060,7 @@ pub fn AppShell(
                                 button {
                                     r#type: "button",
                                     class: "{status_cls}",
-                                    "data-tip": "{status_tip}",
+                                    title: "{status_tip}",
                                     "aria-label": "{status_tip}",
                                     onclick: move |_| navigate_focus(NavView::Overview),
                                     span { class: "relative shrink-0 size-7",
@@ -2070,11 +2220,10 @@ pub fn AppShell(
                                             return;
                                         }
                                         workspace.write().focus_pane(pid);
-                                        // not navigation: the address follows, but Back gains no step
+                                        // Focus changes update the page title without rewriting browser history.
                                         #[cfg(feature = "web")]
                                         {
                                             let v = workspace.read().active_view();
-                                            crate::client::replace_path(v.path());
                                             crate::client::set_document_title(&format!("{} · Parallax", v.title()));
                                         }
                                     },
@@ -2482,7 +2631,10 @@ fn SplitNodeView(
                 div {
                     class: "{container_cls}",
                     "data-split-id": "{id}",
-                    div { class: "{half_cls}", style: "{first_style}",
+                    div {
+                        class: "{half_cls}",
+                        style: "{first_style}",
+                        inert: zoom_side == Some(false),
                         if closing_side == Some(true) {
                             SplitCloseOverlay {}
                         }
@@ -2538,8 +2690,9 @@ fn SplitNodeView(
                     div {
                         role: "separator",
                         "aria-orientation": if axis == SplitAxis::Horizontal { "vertical" } else { "horizontal" },
+                        "aria-hidden": if zoom_side.is_some() { "true" } else { "false" },
                         title: "Drag to resize · Double-click to reset · Arrow keys when focused",
-                        tabindex: "0",
+                        tabindex: if zoom_side.is_some() { "-1" } else { "0" },
                         class: "{divider_cls}",
                         onkeydown: move |ev: KeyboardEvent| {
                             let step = match (axis, ev.key()) {
@@ -2568,7 +2721,10 @@ fn SplitNodeView(
                         }
                     }
 
-                    div { class: "{half_cls}", style: "{second_style}",
+                    div {
+                        class: "{half_cls}",
+                        style: "{second_style}",
+                        inert: zoom_side == Some(true),
                         if closing_side == Some(false) {
                             SplitCloseOverlay {}
                         }
@@ -3187,6 +3343,7 @@ fn MobileNavDrawer(
             role: "dialog",
             "aria-label": "Navigation menu",
             "aria-hidden": if open { "false" } else { "true" },
+            inert: !open,
             if open {
                 div { class: "px-drawer-catch", onclick: move |_| on_close.call(()) }
             }
@@ -3806,6 +3963,7 @@ fn PaneTabStrip(
                                                 }
                                             },
                                             div {
+                                                id: "px-tab-{tid}",
                                                 role: "tab",
                                                 title: "{tab_tooltip}",
                                                 "aria-selected": if is_tab_active { "true" } else { "false" },
@@ -3813,10 +3971,26 @@ fn PaneTabStrip(
                                                 tabindex: "0",
                                                 class: "relative group px-tab-base {tab_cls}",
                                                 onclick: move |_| on_activate_tab.call((pane_id, idx)),
-                                                onkeydown: move |ev: KeyboardEvent| {
-                                                    if ev.key() == Key::Enter || ev.key() == Key::Character(" ".to_string()) {
-                                                        ev.prevent_default();
-                                                        on_activate_tab.call((pane_id, idx));
+                                                onkeydown: {
+                                                    let tab_ids: Vec<TabId> = pane.tabs.iter().map(|t| t.id).collect();
+                                                    move |ev: KeyboardEvent| {
+                                                        let target_idx = match ev.key() {
+                                                            Key::Enter => Some(idx),
+                                                            Key::Character(ref s) if s == " " => Some(idx),
+                                                            Key::ArrowRight => (idx + 1 < tab_ids.len()).then_some(idx + 1),
+                                                            Key::ArrowLeft => idx.checked_sub(1),
+                                                            Key::Home if !tab_ids.is_empty() => Some(0),
+                                                            Key::End if !tab_ids.is_empty() => Some(tab_ids.len() - 1),
+                                                            _ => None,
+                                                        };
+                                                        if let Some(next) = target_idx {
+                                                            ev.prevent_default();
+                                                            on_activate_tab.call((pane_id, next));
+                                                            #[cfg(feature = "web")]
+                                                            if let Some(next_tid) = tab_ids.get(next) {
+                                                                crate::client::focus_element_by_id(&format!("px-tab-{next_tid}"));
+                                                            }
+                                                        }
                                                     }
                                                 },
                                                 ondoubleclick: move |_| ctl.zoom.call(pane_id),

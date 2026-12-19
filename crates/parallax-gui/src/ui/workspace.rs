@@ -296,29 +296,66 @@ impl SplitNode {
         }
     }
 
-    fn normalize_nodes(&mut self, next_id: &mut u64) {
+    fn normalize_nodes(&mut self, next_id: &mut u64, seen: &mut std::collections::HashSet<u64>) {
+        fn alloc_unique(next_id: &mut u64, seen: &mut std::collections::HashSet<u64>) -> u64 {
+            loop {
+                let candidate = *next_id;
+                *next_id = next_id.wrapping_add(1).max(1);
+                if seen.insert(candidate) {
+                    return candidate;
+                }
+            }
+        }
         match self {
             SplitNode::Leaf(p) => {
+                if p.id == 0 || !seen.insert(p.id) {
+                    p.id = alloc_unique(next_id, seen);
+                }
                 if p.tabs.is_empty() {
-                    let tid = *next_id;
-                    *next_id = next_id.wrapping_add(1).max(1);
+                    let tid = alloc_unique(next_id, seen);
                     p.tabs.push(TabInstance::new(tid, NavView::Overview));
+                } else {
+                    for t in &mut p.tabs {
+                        if t.id == 0 || !seen.insert(t.id) {
+                            t.id = alloc_unique(next_id, seen);
+                        }
+                    }
                 }
                 p.active_tab = p.active_tab.min(p.tabs.len().saturating_sub(1));
             }
             SplitNode::Split {
+                id,
                 ratio,
                 first,
                 second,
                 ..
             } => {
+                if *id == 0 || !seen.insert(*id) {
+                    *id = alloc_unique(next_id, seen);
+                }
                 if !ratio.is_finite() {
                     *ratio = 0.5;
                 } else {
                     *ratio = ratio.clamp(0.15, 0.85);
                 }
-                first.normalize_nodes(next_id);
-                second.normalize_nodes(next_id);
+                first.normalize_nodes(next_id, seen);
+                second.normalize_nodes(next_id, seen);
+            }
+        }
+    }
+
+    fn collect_visible_log_filters(&self, out: &mut Vec<String>) {
+        match self {
+            SplitNode::Leaf(p) => {
+                if let Some(tab) = p.active() {
+                    if tab.view == NavView::Logs && !out.contains(&tab.log_peer_filter) {
+                        out.push(tab.log_peer_filter.clone());
+                    }
+                }
+            }
+            SplitNode::Split { first, second, .. } => {
+                first.collect_visible_log_filters(out);
+                second.collect_visible_log_filters(out);
             }
         }
     }
@@ -348,16 +385,24 @@ impl WorkspaceState {
     }
 
     /// Repair invariants after loading a serialized layout from browser
-    /// storage so future ID allocations, ratios, and focus never drift.
+    /// storage so duplicate IDs, ratios, empty panes, and focus never drift.
     pub fn normalize(&mut self) {
         let floor = self.root.max_id().saturating_add(1).max(1);
         if self.next_id < floor {
             self.next_id = floor;
         }
-        self.root.normalize_nodes(&mut self.next_id);
+        let mut seen = std::collections::HashSet::new();
+        self.root.normalize_nodes(&mut self.next_id, &mut seen);
         if self.root.find_pane(self.active_pane).is_none() {
             self.active_pane = self.root.first_pane_id();
         }
+    }
+
+    /// Distinct log filters across all currently visible panes showing Activity Logs.
+    pub fn visible_log_filters(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.root.collect_visible_log_filters(&mut out);
+        out
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -1247,5 +1292,46 @@ mod tests {
         // New IDs allocated after restore must not collide with existing IDs.
         let new_tab = restored.workspace.open_new_tab_in_active(NavView::Logs);
         assert!(new_tab > 3);
+    }
+
+    #[test]
+    fn normalize_deduplicates_colliding_ids_and_collects_visible_log_filters() {
+        let mut ws = WorkspaceState {
+            root: SplitNode::Split {
+                id: 1,
+                axis: SplitAxis::Horizontal,
+                ratio: f32::NAN,
+                first: Box::new(SplitNode::Leaf(PaneGroup {
+                    id: 1,
+                    tabs: vec![
+                        TabInstance {
+                            id: 2,
+                            view: NavView::Logs,
+                            peer_filter: PeerFilter::All,
+                            selected_node: None,
+                            selected_peer: None,
+                            log_peer_filter: "sister-phone".to_string(),
+                        },
+                        TabInstance::new(2, NavView::Overview),
+                    ],
+                    active_tab: 0,
+                })),
+                second: Box::new(SplitNode::Leaf(PaneGroup {
+                    id: 1,
+                    tabs: vec![TabInstance::new(2, NavView::Logs)],
+                    active_tab: 99,
+                })),
+            },
+            active_pane: 999,
+            next_id: 0,
+        };
+        ws.normalize();
+        let mut pane_ids = Vec::new();
+        ws.root.pane_ids(&mut pane_ids);
+        assert_eq!(pane_ids.len(), 2);
+        assert_ne!(pane_ids[0], pane_ids[1]);
+        assert!(pane_ids.contains(&ws.active_pane));
+        let filters = ws.visible_log_filters();
+        assert_eq!(filters, vec!["sister-phone".to_string(), String::new()]);
     }
 }

@@ -19,9 +19,9 @@
   --px-ink: #f1f1f2;
   --px-ink-2: #a3a4a8;
   --px-muted: #6e6f74;
-  --px-crimson: #e8263c;
-  --px-crimson-soft: rgba(232, 38, 60, 0.14);
-  --px-crimson-ring: rgba(232, 38, 60, 0.42);
+  --px-crimson: #ff3b26;
+  --px-crimson-soft: rgba(255, 59, 38, 0.14);
+  --px-crimson-ring: rgba(255, 59, 38, 0.42);
   --px-wg: #22c55e;
   --px-wg-soft: rgba(34, 197, 94, 0.13);
   --px-ts: #38bdf8;
@@ -49,9 +49,9 @@
   --px-ink: #141518;
   --px-ink-2: #505157;
   --px-muted: #77787e;
-  --px-crimson: #d91e36;
-  --px-crimson-soft: rgba(217, 30, 54, 0.10);
-  --px-crimson-ring: rgba(217, 30, 54, 0.36);
+  --px-crimson: #d62036;
+  --px-crimson-soft: rgba(214, 32, 54, 0.10);
+  --px-crimson-ring: rgba(214, 32, 54, 0.36);
   --px-wg: #15803d;
   --px-wg-soft: rgba(21, 128, 61, 0.10);
   --px-ts: #0284c7;
@@ -197,7 +197,7 @@
    not a separate ring. The wall's glass carries on under it, so it has the same frost; this only adds
    the curve's shading (lit along the top, shaded along the bottom, no line where it leaves the wall)
    and a touch more milk and grain, as a curved frosted edge scatters more light. Sizes are percentages of the port or cqw (hundredths of its width),
-   so the rim scales with it. /assets/signin.js cuts the wall's glass away under it (its `lip`). */
+   so the rim scales with it. /assets/bead-stage.js cuts the wall's glass away under it (its `lip`). */
 .px-port::before {
   content: "";
   position: absolute;
@@ -357,22 +357,6 @@ main { scrollbar-gutter: stable; }
 /* The current page in the sidebar: a plain square behind its (solid tint) icon. */
 .px-rail-active { background: var(--px-hover); }
 .light .px-rail-active { background: rgb(0 0 0 / .07); }
-
-/* Tooltip for the sidebar's icon buttons: a small rounded label to the right of the button, in place
-   of the browser's own (title) tooltip. The text comes from data-tip. One shared box, placed by the
-   script in pages.rs with fixed positioning, because the sidebar scrolls and would clip a label drawn
-   inside it. It waits a moment before showing, so sweeping down the rail doesn't flash every label. */
-.px-tipbox {
-  position: fixed; left: 0; top: 0; z-index: 60; max-width: 440px;
-  padding: 6px 10px; border-radius: 9px; pointer-events: none;
-  font-family: var(--font-sans, inherit); font-size: 13px; font-weight: 550; line-height: 1.3; letter-spacing: 0;
-  color: var(--px-ink); background: var(--px-elevated);
-  box-shadow: 0 0 0 1px var(--px-edge), 0 6px 16px rgb(0 0 0 / .28), 0 2px 4px rgb(0 0 0 / .18);
-  opacity: 0; transform: translate(-4px, -50%);
-  transition: opacity 120ms ease, transform 160ms var(--ease-out-strong);
-}
-.px-tipbox.on { opacity: 1; transform: translate(0, -50%); transition-delay: 350ms; }
-@media (prefers-reduced-motion: reduce) { .px-tipbox, .px-tipbox.on { transition: opacity 120ms ease; transform: translate(0, -50%); } }
 
 /* Settings: a large modal (Discord style) with its sections down the left. */
 @layer components {
@@ -792,23 +776,6 @@ nav.px-rail.px-rail-drag .px-rail-label .px-ch { transition: none; }
 :where(button, a, [role="tab"], [role="menuitem"], [tabindex="0"]):focus-visible { outline: 2px solid var(--px-ink-2); outline-offset: 2px; }
 .px-rail-btn:focus-visible, .px-settings-link:focus-visible { outline-offset: -2px; }
 
-/* Leaving: the settings modal, the peer panel and the small panels fade out instead of vanishing. pages.rs keeps a
-   copy of the element in place for the length of the animation (.px-exit); a close from the keyboard skips it. */
-.px-exit, .px-exit * { pointer-events: none !important; }
-.px-settings-overlay.px-exit { animation: px-fade-out 130ms ease both !important; }
-.px-settings-overlay.px-exit .px-settings { animation: px-pop-out 130ms var(--ease-out-strong) both !important; }
-.px-pop.px-exit, .px-pop-scrim.px-exit, .px-toast-row.px-exit { animation: px-fade-out 110ms ease both !important; }
-.px-insp.px-exit { animation: px-fade-out 160ms ease both !important; }
-.px-insp.px-exit .px-insp-card { animation: px-sheet-out 180ms var(--ease-out-strong) both !important; }
-@media (min-width: 1024px) {
-  .px-insp.px-exit { animation: px-insp-out 200ms var(--ease-out-strong) both !important; }
-  .px-insp.px-exit .px-insp-card { animation: none !important; }
-}
-@keyframes px-fade-out { from { opacity: 1; } to { opacity: 0; } }
-@keyframes px-pop-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateY(4px) scale(.985); } }
-@keyframes px-insp-out { from { width: 20rem; opacity: 1; } to { width: 0; opacity: 0; } }
-@keyframes px-sheet-out { from { transform: none; } to { transform: translateY(100%); } }
-
 /* Phone: tighter listener rows so an address fits beside its status. */
 @media (max-width: 639px) { .px-ov-row { gap: 10px; padding-left: 14px; padding-right: 14px; } .px-ov-row > div.flex-1 { min-width: 72px; } }
 
@@ -867,20 +834,6 @@ nav.px-rail.px-rail-drag .px-rail-label .px-ch { transition: none; }
   }
 }
 
-/* Zip ties on the Topology wires (pages.rs): the line being drawn, and the tie that holds the wires it crossed. */
-.px-wires { cursor: crosshair; }
-.px-wires button { cursor: pointer; }
-.px-tie-layer { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
-.px-tie-draw { stroke: var(--px-ink-2); stroke-width: 1.2; stroke-dasharray: 3 3; stroke-linecap: round; opacity: .7; }
-.px-tie-draw.px-fade { transition: opacity 160ms ease; opacity: 0; }
-.px-tie { pointer-events: all; cursor: grab; }
-.px-tie-moving, .px-tie-moving .px-tie { cursor: grabbing; }
-.px-tie .px-tie-hit { fill: transparent; }
-.px-tie rect:not(.px-tie-hit) { fill: var(--px-ink-2); opacity: .8; transition: opacity 120ms ease, fill 120ms ease; }
-.px-tie:hover rect:not(.px-tie-hit) { opacity: 1; fill: var(--px-ink); }
-/* the wires a line being drawn would tie */
-.px-wires path.px-tie-pick { stroke: var(--px-ink); opacity: 1; }
-
 /* Overlays share one set of parts.
    - The backdrop colour behind a dialog, sheet or the settings window (lighter in the light theme).
    - .px-pop: a popover or menu. The panel's edge plus the raised shadow, and it pops in as it fades out.
@@ -903,7 +856,7 @@ nav.px-rail.px-rail-drag .px-rail-label .px-ch { transition: none; }
   @media (pointer: coarse) { .px-close { width: 40px; height: 40px; } .px-close-sm { width: 32px; height: 32px; } }
 }
 /* the phone inspector's backdrop fades in too (on a wide screen it slides in as a column instead) */
-@media (max-width: 1023px) { .px-insp:not(.px-exit) { animation: px-fade-in 160ms ease both; } }
+@media (max-width: 1023px) { .px-insp { animation: px-fade-in 160ms ease both; } }
 @media (prefers-reduced-motion: reduce) { .px-pop, .px-pop-scrim { animation: none; } }
 
 /* The inspector inside a pane. The pane's page and the inspector sit in one row, sized by the pane (not the window,
@@ -913,13 +866,9 @@ nav.px-rail.px-rail-drag .px-rail-label .px-ch { transition: none; }
 .px-pane-row { position: relative; flex: 1; min-height: 0; display: flex; container: pane / inline-size; }
 .px-insp.px-insp-pane { flex: none; width: 20rem; display: flex; flex-direction: column; padding: 0 6px 6px 0; overflow: hidden; animation: px-insp-in 300ms var(--ease-out-strong) both; }
 .px-insp-pane .px-insp-card { min-width: calc(20rem - 6px); animation: none; }
-.px-insp.px-insp-pane.px-exit { animation: px-insp-out 200ms var(--ease-out-strong) both !important; }
-.px-insp.px-insp-pane.px-exit .px-insp-card { animation: none !important; }
 @container pane (max-width: 640px) {
   .px-insp.px-insp-pane { position: absolute; z-index: 6; top: 0; right: 0; bottom: 0; width: min(20rem, calc(100% - 36px)); padding: 0 6px 6px 0; animation: px-insp-slide 240ms var(--ease-out-strong) both; }
   .px-insp-pane .px-insp-card { min-width: 0; box-shadow: var(--shadow-px-overlay); }
-  .px-insp.px-insp-pane.px-exit { animation: px-insp-slide-out 160ms ease both !important; }
 }
 @keyframes px-insp-slide { from { transform: translateX(28px); opacity: 0; } to { transform: none; opacity: 1; } }
-@keyframes px-insp-slide-out { from { transform: none; opacity: 1; } to { transform: translateX(28px); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .px-insp.px-insp-pane { animation: none; } }

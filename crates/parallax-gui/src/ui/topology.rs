@@ -466,8 +466,7 @@ pub fn TopologyPanel(
                         }
                     }
 
-                    // The lane: every wire, and the shared grants as pills on them. Drawing a line across wires
-                    // zip-ties them together there (pages.rs); each wire keeps its untied shape in data-d.
+                    // The lane: every wire and the shared grants as pills on them.
                     div { class: "px-wires relative", style: "height: {svg_height}px;",
                         svg {
                             class: "absolute inset-0 overflow-visible",
@@ -479,7 +478,6 @@ pub fn TopologyPanel(
                                 path {
                                     key: "w-{i}",
                                     d: "{d}",
-                                    "data-d": "{d}",
                                     fill: "none",
                                     stroke: "{color}",
                                     stroke_width: if *lit { "2.5" } else { "1.6" },

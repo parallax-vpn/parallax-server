@@ -77,7 +77,7 @@ pub fn AuthScreen(status: AuthStatus, on_authenticated: EventHandler<AuthStatus>
     rsx! {
         // Centred: the port above the title and form.
         div { class: "relative z-10 min-h-[100dvh] text-px-ink flex flex-col items-center justify-center gap-7 p-6 pt-safe pb-safe",
-            // Bead, live, in his app-icon tile: /assets/signin.js mounts the WebGL renderer
+            // Bead, live, in his app-icon tile: /assets/bead-stage.js mounts the WebGL renderer
             // (assets/source/bead.js) here. Without WebGL it stays an empty dark tile.
             div {
                 id: "px-signin-bead",

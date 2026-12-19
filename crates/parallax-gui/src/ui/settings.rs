@@ -89,6 +89,14 @@ pub struct TabsPref {
 #[derive(Clone, Copy, Debug)]
 pub struct SettingsSection(pub Signal<Section>);
 
+/// Shell-provided hooks notified when admin credentials rotate so the live SSE
+/// stream reconnects immediately with the fresh cookie and the sessions list refreshes.
+#[derive(Clone, Copy, Debug)]
+pub struct AccountSync {
+    pub on_password_changed: Callback<()>,
+    pub sessions_rev: Signal<u32>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Section {
     Security,
@@ -175,10 +183,8 @@ pub fn SettingsPanel(
     let on_theme = use_callback(move |mode: &'static str| {
         #[cfg(feature = "web")]
         {
-            // the shell saves an explicit light/dark when told; saving the mode again afterwards keeps "system"
             let light = crate::client::apply_theme_mode(mode);
             on_set_light_mode.call(light);
-            crate::client::apply_theme_mode(mode);
             let next = picked.peek().wrapping_add(1);
             picked.set(next);
         }
@@ -188,15 +194,22 @@ pub fn SettingsPanel(
         }
     });
 
+    let is_modal = on_close.is_some();
+
     rsx! {
-        div { class: "px-settings", role: "dialog", "aria-modal": "true", "aria-label": "Settings",
+        div {
+            class: "px-settings",
+            role: if is_modal { "dialog" } else { "region" },
+            "aria-modal": if is_modal { "true" } else { "false" },
+            "aria-label": "Settings",
+            tabindex: if is_modal { "-1" } else { "" },
             "data-detail": if in_detail { "true" } else { "false" },
             if let Some(on_dock) = on_dock {
                 button {
                     r#type: "button",
+                    title: "Open in a pane",
                     "aria-label": "Open settings in a pane",
-                    "data-tip": "Open in a pane",
-                    class: "px-tip px-settings-x px-settings-dock",
+                    class: "px-settings-x px-settings-dock",
                     onclick: move |_| on_dock.call(()),
                     super::icons::IconSplitHorizontal {}
                 }
@@ -469,6 +482,7 @@ fn ChangePassword() -> Element {
         }
         #[cfg(feature = "web")]
         {
+            let account_sync = try_use_context::<AccountSync>();
             let others = *sign_out_others.read();
             spawn(async move {
                 busy.set(true);
@@ -490,6 +504,9 @@ fn ChangePassword() -> Element {
                         confirm.set(String::new());
                         open.set(false);
                         done.set(true);
+                        if let Some(sync) = account_sync {
+                            sync.on_password_changed.call(());
+                        }
                     }
                     Err(e) => err.set(Some(e.message)),
                 }
@@ -558,6 +575,24 @@ fn ChangePassword() -> Element {
     }
 }
 
+fn format_session_ago(created_at: i64) -> String {
+    #[cfg(feature = "web")]
+    let now = crate::client::current_unix_secs();
+    #[cfg(not(feature = "web"))]
+    let now = created_at;
+    let s = (now - created_at).max(0);
+    if s < 60 {
+        "just now".into()
+    } else if s < 3600 {
+        format!("{} min ago", s / 60)
+    } else if s < 86_400 {
+        format!("{} h ago", s / 3600)
+    } else {
+        let d = s / 86_400;
+        format!("{d} {} ago", if d == 1 { "day" } else { "days" })
+    }
+}
+
 /// Every browser signed in as the admin. Others can be signed out one by one or all at once;
 /// this browser signs out from the sidebar or the Admin & security page.
 #[component]
@@ -568,12 +603,16 @@ fn SessionsList() -> Element {
     let mut err = use_signal(|| Option::<String>::None);
     #[allow(unused_mut)]
     let mut reload = use_signal(|| 0u32);
+    let account_sync = try_use_context::<AccountSync>();
     #[cfg(not(feature = "web"))]
-    let _ = reload;
+    let _ = (reload, account_sync);
 
     #[cfg(feature = "web")]
     use_effect(move || {
         let _ = reload.read();
+        if let Some(sync) = account_sync {
+            let _ = sync.sessions_rev.read();
+        }
         spawn(async move {
             match crate::client::get_json::<crate::types::SessionsResponse>("/api/auth/sessions")
                 .await
@@ -636,21 +675,26 @@ fn SessionsList() -> Element {
             Some(list) => rsx! {
                 Group { label: "Signed in",
                     for s in list {
-                        Row {
-                            key: "{s.id}",
-                            title: "{s.device}",
-                            sub: "Signed in {s.signed_in}",
-                            if s.current {
-                                span { class: "px-tag", "This browser" }
-                            } else {
-                                button {
-                                    r#type: "button",
-                                    class: "px-settings-btn",
-                                    onclick: {
-                                        let id = s.id.clone();
-                                        move |_| revoke(id.clone())
-                                    },
-                                    "Sign out"
+                        {
+                            let signed_in = format_session_ago(s.created_at);
+                            rsx! {
+                                Row {
+                                    key: "{s.id}",
+                                    title: "{s.device}",
+                                    sub: "Signed in {signed_in}",
+                                    if s.current {
+                                        span { class: "px-tag", "This browser" }
+                                    } else {
+                                        button {
+                                            r#type: "button",
+                                            class: "px-settings-btn",
+                                            onclick: {
+                                                let id = s.id.clone();
+                                                move |_| revoke(id.clone())
+                                            },
+                                            "Sign out"
+                                        }
+                                    }
                                 }
                             }
                         }

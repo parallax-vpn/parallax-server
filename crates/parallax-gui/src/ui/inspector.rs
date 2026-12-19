@@ -27,6 +27,8 @@ pub fn InspectorDrawer(
     #[allow(unused_mut)]
     let mut icons = use_context::<Signal<crate::types::PeerIcons>>();
     let mut picking = use_signal(|| false);
+    #[allow(unused_mut)]
+    let mut icon_err = use_signal(|| Option::<String>::None);
     let target_peer_name = selected_node
         .as_deref()
         .and_then(|id| id.strip_prefix("peer:"))
@@ -226,14 +228,16 @@ pub fn InspectorDrawer(
                                     let peer = peer.clone();
                                     #[cfg(feature = "web")]
                                     spawn(async move {
+                                        icon_err.set(None);
                                         let body = crate::types::PeerIconRequest { peer, icon: Some(key.to_string()) };
-                                        if let Ok(all) = crate::client::post_json::<_, crate::types::PeerIcons>("/api/peer-icons", &body).await {
-                                            icons.set(all);
+                                        match crate::client::post_json::<_, crate::types::PeerIcons>("/api/peer-icons", &body).await {
+                                            Ok(all) => icons.set(all),
+                                            Err(e) => icon_err.set(Some(e.message)),
                                         }
                                     });
                                     #[cfg(not(feature = "web"))]
                                     {
-                                        let _ = (&peer, key);
+                                        let _ = (&peer, key, &icon_err);
                                     }
                                 }
                             },
@@ -241,6 +245,12 @@ pub fn InspectorDrawer(
                             span { "{name}" }
                         }
                     }
+                }
+            }
+            if let Some(msg) = icon_err.read().as_ref() {
+                super::components::InlineAlert {
+                    kind: super::components::AlertKind::Error,
+                    message: msg.clone(),
                 }
             }
             // What can this peer reach?

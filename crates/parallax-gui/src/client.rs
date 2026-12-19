@@ -24,8 +24,15 @@ struct StoredWorkspace {
 }
 const SIDEBAR_AUTO_STORAGE_KEY: &str = "parallax-sidebar-auto";
 const LAYOUTS_STORAGE_KEY: &str = "parallax-layouts";
-const DARK_THEME_COLOR: &str = "#0c0c0c";
+const LAYOUTS_VERSION: u32 = 1;
+const DARK_THEME_COLOR: &str = "#0b0c0e";
 const LIGHT_THEME_COLOR: &str = "#f4f5f7";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredLayouts {
+    v: u32,
+    layouts: Vec<crate::ui::workspace::SavedLayout>,
+}
 
 /// Structured client error returned by API helpers so callers can handle
 /// HTTP 401 (expired session) and HTTP 409 (revision conflict) specifically.
@@ -296,12 +303,6 @@ pub fn apply_theme_mode(mode: &str) -> bool {
     light
 }
 
-/// Toggle the `.light` class on `<html>`, update `<meta name="theme-color">`, and persist the selection in
-/// localStorage (an explicit choice, so it stops following the system).
-pub fn apply_theme_class(light: bool) {
-    apply_theme_mode(if light { "light" } else { "dark" });
-}
-
 /// The arrangement of tabs and splits left open last time, if one was saved under the current version.
 pub fn load_workspace() -> Option<crate::ui::workspace::WorkspaceState> {
     let raw = web_sys::window()?
@@ -412,6 +413,7 @@ pub fn viewport_width() -> Option<u32> {
 }
 
 /// Load saved workspace split layouts from `localStorage`.
+/// Accepts both the current versioned envelope and legacy unversioned arrays.
 pub fn load_saved_layouts() -> Vec<crate::ui::workspace::SavedLayout> {
     let Some(window) = web_sys::window() else {
         return Vec::new();
@@ -422,8 +424,12 @@ pub fn load_saved_layouts() -> Vec<crate::ui::workspace::SavedLayout> {
     let Ok(Some(raw)) = storage.get_item(LAYOUTS_STORAGE_KEY) else {
         return Vec::new();
     };
-    let mut layouts =
-        serde_json::from_str::<Vec<crate::ui::workspace::SavedLayout>>(&raw).unwrap_or_default();
+    let mut layouts = match serde_json::from_str::<StoredLayouts>(&raw) {
+        Ok(env) if env.v == LAYOUTS_VERSION => env.layouts,
+        _ => {
+            serde_json::from_str::<Vec<crate::ui::workspace::SavedLayout>>(&raw).unwrap_or_default()
+        }
+    };
     for layout in &mut layouts {
         layout.workspace.normalize();
     }
@@ -436,9 +442,127 @@ pub fn save_saved_layouts(layouts: &[crate::ui::workspace::SavedLayout]) {
         return;
     };
     if let Ok(Some(storage)) = window.local_storage() {
-        if let Ok(json) = serde_json::to_string(layouts) {
+        let env = StoredLayouts {
+            v: LAYOUTS_VERSION,
+            layouts: layouts.to_vec(),
+        };
+        if let Ok(json) = serde_json::to_string(&env) {
             let _ = storage.set_item(LAYOUTS_STORAGE_KEY, &json);
         }
+    }
+}
+
+/// Current browser wall-clock time in Unix seconds (used for relative timestamps).
+pub fn current_unix_secs() -> i64 {
+    (js_sys::Date::now() / 1000.0).floor() as i64
+}
+
+/// Apply the `.light` class and `<meta name="theme-color">` without overwriting
+/// the stored `"system"` preference in `localStorage`.
+pub fn sync_theme_dom(light: bool) {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    if let Some(root) = doc.document_element() {
+        let list = root.class_list();
+        if light {
+            let _ = list.add_1("light");
+        } else {
+            let _ = list.remove_1("light");
+        }
+    }
+    if let Ok(Some(meta)) = doc.query_selector(r#"meta[name="theme-color"]"#) {
+        let _ = meta.set_attribute(
+            "content",
+            if light {
+                LIGHT_THEME_COLOR
+            } else {
+                DARK_THEME_COLOR
+            },
+        );
+    }
+}
+
+/// Scroll every selected tab into view within its horizontal tab strip.
+pub fn scroll_active_tabs_into_view() {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let Ok(nodes) = doc.query_selector_all(r#"[role="tab"][aria-selected="true"]"#) else {
+        return;
+    };
+    let opts = web_sys::ScrollIntoViewOptions::new();
+    opts.set_block(web_sys::ScrollLogicalPosition::Nearest);
+    opts.set_inline(web_sys::ScrollLogicalPosition::Nearest);
+    for i in 0..nodes.length() {
+        if let Some(el) = nodes
+            .get(i)
+            .and_then(|n| n.dyn_into::<web_sys::HtmlElement>().ok())
+        {
+            if el.offset_width() > 0 {
+                el.scroll_into_view_with_scroll_into_view_options(&opts);
+            }
+        }
+    }
+}
+
+/// Trigger the desktop sidebar slide-over animation on `.px-work-edge` when
+/// toggled via button (skipped under `prefers-reduced-motion: reduce`).
+pub fn trigger_sidebar_slide(expanded: bool) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    if window
+        .match_media("(prefers-reduced-motion: reduce)")
+        .ok()
+        .flatten()
+        .is_some_and(|q| q.matches())
+    {
+        return;
+    }
+    let Some(doc) = window.document() else {
+        return;
+    };
+    let Ok(Some(page)) = doc.query_selector(".px-work-edge") else {
+        return;
+    };
+    let cls = page.class_list();
+    let _ = cls.remove_2("px-slide-open", "px-slide-shut");
+    if let Some(html) = page.dyn_ref::<web_sys::HtmlElement>() {
+        let _ = html.offset_width();
+    }
+    let _ = cls.add_1(if expanded {
+        "px-slide-open"
+    } else {
+        "px-slide-shut"
+    });
+}
+
+/// Focus an element by DOM `id` if present.
+pub fn focus_element_by_id(id: &str) {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(id))
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = el.focus();
+    }
+}
+
+/// Return the DOM `id` of the currently focused element, if any.
+pub fn active_element_id() -> Option<String> {
+    let id = web_sys::window()?.document()?.active_element()?.id();
+    (!id.is_empty()).then_some(id)
+}
+
+/// Focus the first matching element for `selector`.
+pub fn focus_selector(selector: &str) {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.query_selector(selector).ok().flatten())
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = el.focus();
     }
 }
 

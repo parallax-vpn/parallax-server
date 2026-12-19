@@ -304,7 +304,14 @@ jobs:
             ~/.cache/cargo-about/cargo-about generate --locked --fail about.hbs -o ~/.cache/licenses/THIRD-PARTY-LICENSES
           fi
           cp ~/.cache/licenses/THIRD-PARTY-LICENSES dist/THIRD-PARTY-LICENSES
+          {
+            printf '\n========================================================================\n'
+            printf 'Embedded font: Allo by Josh Puckett (SIL Open Font License 1.1)\n'
+            printf '========================================================================\n\n'
+            cat assets/fonts/OFL.txt
+          } >> dist/THIRD-PARTY-LICENSES
           grep -q '^  - ring ' dist/THIRD-PARTY-LICENSES
+          grep -q 'SIL OPEN FONT LICENSE' dist/THIRD-PARTY-LICENSES
       - shell: bash # with pipefail
         run: |
           cp target/${{ matrix.target }}/release/parallax dist/parallax

@@ -105,16 +105,15 @@ pub fn RailButton(
     let layout_cls = if expanded { "w-full" } else { "w-9" };
     // the shortcut hints some callers pass are too long for a tooltip; they live in Settings
     let _ = tooltip;
-    let tip_cls = if expanded { "" } else { "px-tip" };
+    let tip_title = if expanded { "" } else { label };
     rsx! {
         button {
             r#type: "button",
-            // its name shows in the app's own tooltip (.px-tip), not the browser's; none when the label is showing
-            "data-tip": "{label}",
+            title: "{tip_title}",
             "aria-label": "{label}",
             "aria-current": if active { "page" } else { "false" },
             draggable: draggable,
-            class: "{tip_cls} px-rail-btn relative h-9 pl-2 pr-2.5 gap-2.5 rounded-lg border flex items-center justify-start overflow-hidden px-press cursor-pointer shrink-0 {layout_cls} {cls}",
+            class: "px-rail-btn relative h-9 pl-2 pr-2.5 gap-2.5 rounded-lg border flex items-center justify-start overflow-hidden px-press cursor-pointer shrink-0 {layout_cls} {cls}",
             onclick: move |e| onclick.call(e),
             onmousedown: move |e| {
                 if let Some(cb) = &onmousedown {

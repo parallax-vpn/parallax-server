@@ -57,12 +57,16 @@ States: `connected` (both beams), `connecting` (one beam, the other drawn in bar
 
 `bead.js` draws Bead live with WebGL (no dependencies), the same renderer as the brand page; `index.html` is a demo of his four states. See `source/README.md`.
 
+### `fonts/`
+
+`Allo-latin.woff2` is a Latin subset of **Allo** by Josh Puckett (used for web GUI headings), bundled with its full licence text in `fonts/OFL.txt` (SIL Open Font License 1.1).
+
 ## Colours
 
 | Name | Hex |
 | --- | --- |
 | Bead grey | `#D9D9D9` |
-| Laser red | `#FF3B26` |
+| Laser red | `#FF3B26` (light-mode UI text/links: `#D62036` for AA contrast) |
 | Laser hot (beam core) | `#FFD9C8` |
 | Plate | `#161517` (gradient from `#1C1D1F`) |
 | Near-black | `#0B0C0E` |

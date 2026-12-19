@@ -222,12 +222,11 @@ pub fn router(state: GuiState) -> Router {
         .route("/assets/boot.js", get(pages::asset_boot_js))
         .route("/assets/theme.js", get(pages::asset_theme_js))
         .route("/assets/bead.js", get(pages::asset_bead_js))
-        .route("/assets/signin.js", get(pages::asset_signin_js))
+        .route("/assets/bead-stage.js", get(pages::asset_bead_stage_js))
         .route(
             "/assets/fonts/Allo-latin.woff2",
             get(pages::asset_allo_woff2),
         )
-        .route("/assets/kubai/{*path}", get(pages::asset_kubai))
         .route("/assets/{*path}", get(pages::asset_embedded))
         .route("/api/auth/status", get(auth::api_auth_status))
         .route("/api/auth/setup", post(auth::api_auth_setup))
@@ -1356,6 +1355,89 @@ mod tests {
         let (_, _, body) = call(&mut app, sessions_with(&cookie_a3)).await;
         let list: crate::types::SessionsResponse = serde_json::from_str(&body).unwrap();
         assert_eq!(list.sessions.len(), 1, "{body}");
+
+        // Typos in auth/icon request bodies fail loudly (deny_unknown_fields).
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/password")
+                .header(CONTENT_TYPE, "application/json")
+                .header("sec-fetch-site", "same-origin")
+                .header(COOKIE, &cookie_a3)
+                .body(Body::from(
+                    r#"{"current_password":"super-secret-password","new_password":"another-password","signout_others":false}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Peer icons: auth required, unknown icon -> 400, unknown peer -> 404,
+        // cross-site -> 403, valid set/replace/clear -> 200.
+        assert_eq!(
+            call(
+                &mut app,
+                Request::builder()
+                    .uri("/api/peer-icons")
+                    .body(Body::empty())
+                    .unwrap()
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let post_icon = |site: &'static str, body: &'static str| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/peer-icons")
+                .header(CONTENT_TYPE, "application/json")
+                .header("sec-fetch-site", site)
+                .header(COOKIE, &cookie_a3)
+                .body(Body::from(body))
+                .unwrap()
+        };
+        assert_eq!(
+            call(
+                &mut app,
+                post_icon("cross-site", r#"{"peer":"sister-phone","icon":"phone"}"#)
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                &mut app,
+                post_icon("same-origin", r#"{"peer":"sister-phone","icon":"rocket"}"#)
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                &mut app,
+                post_icon("same-origin", r#"{"peer":"ghost-peer","icon":"phone"}"#)
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        let (st, _, body) = call(
+            &mut app,
+            post_icon("same-origin", r#"{"peer":"sister-phone","icon":"phone"}"#),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(body.contains(r#""sister-phone":"phone""#), "{body}");
+        let (st, _, body) = call(
+            &mut app,
+            post_icon("same-origin", r#"{"peer":"sister-phone","icon":null}"#),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body.trim(), "{}");
 
         // Favicon, manifest, and theme boot script serve cleanly with security headers.
         for (uri, ct) in [
