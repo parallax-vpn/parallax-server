@@ -45,8 +45,6 @@ pub fn InspectorDrawer(
                 Some(("GUI", "px-tag"))
             } else if g.everyone {
                 Some(("everyone", "px-tag"))
-            } else if g.direct {
-                Some(("direct", "px-tag"))
             } else {
                 None
             };
@@ -136,10 +134,10 @@ pub fn InspectorDrawer(
                 .peers
                 .iter()
                 .filter(|p| {
-                    snap.topology
-                        .edges
-                        .iter()
-                        .any(|e| e.from == p.id && grant_ids.contains(&e.to.as_str()))
+                    snap.topology.edges.iter().any(|e| {
+                        (e.from == p.id && e.to == tid)
+                            || (e.from == p.id && grant_ids.contains(&e.to.as_str()))
+                    })
                 })
                 .map(|p| p.name.as_str())
                 .collect();
@@ -327,6 +325,17 @@ pub fn InspectorDrawer(
                         }
                         for h in &p.dns_hostnames {
                             span { class: "px-value", "{h}" }
+                        }
+                    }
+                }
+            }
+
+            if !p.direct_rules.is_empty() {
+                div { class: "space-y-1",
+                    div { class: "px-label", "Direct Rules ({p.direct_rules.len()})" }
+                    div { class: "flex flex-wrap gap-1",
+                        for r in &p.direct_rules {
+                            span { class: "px-value", "{r}" }
                         }
                     }
                 }

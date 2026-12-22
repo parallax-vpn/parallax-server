@@ -552,6 +552,7 @@ fn every_device_of_a_headscale_user_gets_its_peers_grants() {
     cfg.peers.push(Peer {
         name: "grandma".into(),
         grants: vec!["family".into()],
+        rules: Vec::new(),
         log: None,
         log_dns: None,
         transport: TransportKind::Tailscale,

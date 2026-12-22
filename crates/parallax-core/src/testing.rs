@@ -96,6 +96,7 @@ pub fn canonical_config() -> Config {
             Peer {
                 name: "router".into(),
                 grants: vec!["personal".into()],
+                rules: Vec::new(),
                 log: None,
                 log_dns: None,
                 transport: TransportKind::WireGuard,
@@ -117,6 +118,7 @@ pub fn canonical_config() -> Config {
             Peer {
                 name: "laptop".into(),
                 grants: vec!["personal".into()],
+                rules: Vec::new(),
                 log: None,
                 log_dns: None,
                 transport: TransportKind::WireGuard,
@@ -138,6 +140,7 @@ pub fn canonical_config() -> Config {
             Peer {
                 name: "sister-phone".into(),
                 grants: vec!["family".into()],
+                rules: Vec::new(),
                 log: None,
                 log_dns: None,
                 transport: TransportKind::WireGuard,
@@ -174,6 +177,7 @@ pub fn tailscale_peer(name: &str, user: &str, grants: &[&str]) -> Peer {
     Peer {
         name: name.into(),
         grants: grants.iter().map(|g| g.to_string()).collect(),
+        rules: Vec::new(),
         log: None,
         log_dns: None,
         transport: TransportKind::Tailscale,

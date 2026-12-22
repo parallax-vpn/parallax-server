@@ -28,11 +28,7 @@ pub fn GrantsPanel(grants: Vec<GrantRow>) -> Element {
             for g in &grants {
                 div {
                     key: "{g.name}",
-                    class: if g.direct {
-                        "px-panel px-panel-dashed p-4 space-y-3"
-                    } else {
-                        "px-panel p-4 space-y-3"
-                    },
+                    class: "px-panel p-4 space-y-3",
                     div { class: "flex flex-wrap items-center justify-between gap-2",
                         h3 { class: "text-sm font-semibold text-px-ink truncate", "{g.name}" }
                         div { class: "flex flex-wrap items-center gap-1.5",
@@ -41,9 +37,6 @@ pub fn GrantsPanel(grants: Vec<GrantRow>) -> Element {
                             }
                             if g.everyone {
                                 span { class: "px-tag", "everyone" }
-                            }
-                            if g.direct {
-                                span { class: "px-tag", "direct" }
                             }
                             if let Some(lvl) = &g.log {
                                 span { class: "px-tag", "log: {lvl}" }

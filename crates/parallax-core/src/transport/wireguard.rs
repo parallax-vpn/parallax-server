@@ -73,6 +73,7 @@ impl Transport for WireGuardTransport {
         Ok(Peer {
             name: name.to_string(),
             grants: grants.to_vec(),
+            rules: Vec::new(),
             log: None,
             log_dns: None,
             transport: TransportKind::WireGuard,

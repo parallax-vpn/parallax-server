@@ -46,14 +46,12 @@ pub type Resolved = BTreeMap<String, Vec<Ipv4Addr>>;
 /// Every name the configuration uses as a host.
 pub fn used(config: &Config) -> BTreeSet<&str> {
     let services = config.services.iter().map(|s| &s.host);
-    let rules = config
-        .grants
-        .iter()
-        .flat_map(|g| &g.rules)
-        .filter_map(|r| match r {
-            Rule::Host { host, .. } => Some(host),
-            _ => None,
-        });
+    let grant_rules = config.grants.iter().flat_map(|g| &g.rules);
+    let peer_rules = config.peers.iter().flat_map(|p| &p.rules);
+    let rules = grant_rules.chain(peer_rules).filter_map(|r| match r {
+        Rule::Host { host, .. } => Some(host),
+        _ => None,
+    });
     services.chain(rules).filter_map(Host::name).collect()
 }
 
@@ -245,6 +243,9 @@ enum About<'a> {
     /// A grant's rule that gives nothing on the home's public IP, by what
     /// it opens.
     Opening(&'a str, Opening<'a>),
+    /// A peer's direct rule that gives nothing on the home's public IP, by
+    /// what it opens.
+    PeerOpening(&'a str, Opening<'a>),
 }
 
 /// What a rule opens at a named host: the ports (`None`: every port) as
@@ -351,6 +352,23 @@ fn openings(config: &Config) -> Openings<'_> {
         .collect()
 }
 
+/// What each peer's direct rules open at named hosts, by peer name.
+fn peer_openings(config: &Config) -> Openings<'_> {
+    config
+        .peers
+        .iter()
+        .map(|p| {
+            let opens = p
+                .rules
+                .iter()
+                .filter_map(|rule| Opens::of(config, rule))
+                .map(|o| o.key())
+                .collect();
+            (p.name.as_str(), opens)
+        })
+        .collect()
+}
+
 /// Each peer's grants (its own and every `everyone` grant), by peer name;
 /// none for a peer without any.
 fn holdings(config: &Config) -> BTreeMap<&str, BTreeSet<&str>> {
@@ -367,6 +385,7 @@ fn holdings(config: &Config) -> BTreeMap<&str, BTreeSet<&str>> {
 /// What `old` had, for telling whether a rule's problem in `new` is old.
 struct Before<'a> {
     openings: Openings<'a>,
+    peer_openings: Openings<'a>,
     holdings: BTreeMap<&'a str, BTreeSet<&'a str>>,
     /// Grants of `old` that `new` doesn't have: one may have been renamed.
     gone: BTreeSet<&'a str>,
@@ -387,6 +406,7 @@ impl<'a> Before<'a> {
     ) -> Before<'a> {
         Before {
             openings: openings(old),
+            peer_openings: peer_openings(old),
             holdings: holdings(old),
             everyone: old
                 .grants
@@ -397,7 +417,11 @@ impl<'a> Before<'a> {
             limited: tier::tiers(old)
                 .into_iter()
                 .filter(|t| !t.reaches_everything())
-                .flat_map(|t| t.grants.into_iter().map(|g| g.name.as_str()))
+                .flat_map(|t| {
+                    t.peers
+                        .into_iter()
+                        .flat_map(|p| tier::grant_names(old, p).into_iter())
+                })
                 .collect(),
             broken: used(old)
                 .into_iter()
@@ -414,6 +438,12 @@ impl<'a> Before<'a> {
                 .filter(|g| new.grant(g).is_none())
                 .collect(),
         }
+    }
+
+    fn peer_opened(&self, peer: &str, opening: &Opening<'_>) -> bool {
+        self.peer_openings
+            .get(peer)
+            .is_some_and(|set| set.contains(opening))
     }
 
     /// The grants of `old` that `grant` of `new` carries on: itself, or
@@ -499,6 +529,29 @@ fn problems_about<'a>(
             // Every tier holding the grant would say it again.
             if !out.iter().any(|(_, p)| *p == problem) {
                 out.push((About::Opening(grant.name.as_str(), opens.key()), problem));
+            }
+        }
+        for (peer, rule) in t
+            .peers
+            .iter()
+            .flat_map(|p| p.rules.iter().map(move |r| (p, r)))
+        {
+            let Some(opens) = Opens::of(config, rule) else {
+                continue;
+            };
+            let name = opens.name;
+            let at_home = resolved.get(name).is_some_and(|a| a.contains(&home));
+            let Some(why) =
+                public_ip_refusal(&t, opens.ports.as_deref(), opens.proxied).filter(|_| at_home)
+            else {
+                continue;
+            };
+            let problem = format!(
+                "peer '{}': direct rule {}: {name} is the home's public IP {home}, and {why}; it gives nothing there",
+                peer.name, opens.what
+            );
+            if !out.iter().any(|(_, p)| *p == problem) {
+                out.push((About::PeerOpening(peer.name.as_str(), opens.key()), problem));
             }
         }
     }
@@ -641,11 +694,18 @@ pub fn check_save(
                 let all_held = before.as_ref().is_some_and(|before| {
                     limited
                         .iter()
-                        .filter(|t| t.grants.iter().any(|g| g.name == *grant))
                         .flat_map(|t| &t.peers)
+                        .filter(|p| everyone || p.grants.iter().any(|g| g == grant))
                         .all(|p| before.held(&p.name, grant, opening, everyone))
                 });
                 !(gave_nothing && all_held)
+            }
+            About::PeerOpening(peer, opening) => {
+                let gave_nothing = broken(opening.name) || at_home_then(opening.name);
+                let held_before = before
+                    .as_ref()
+                    .is_some_and(|before| before.peer_opened(peer, opening));
+                !(gave_nothing && held_before)
             }
         })
         .map(|(_, problem)| problem)
@@ -1736,5 +1796,57 @@ mod tests {
         new.peers.push(guest);
         let r = FakeResolver::new();
         assert!(check_save(Some(&old), Some(HOME), &new, Some(HOME), &r, &known).is_err());
+    }
+
+    #[test]
+    fn direct_peer_host_names_are_tracked_and_checked_on_home_public_ip() {
+        let mut cfg = canonical_config();
+        cfg.peers[2].rules.push(Rule::Host {
+            host: Host::Name(NAS.into()),
+            ports: vec![PortSpec::one(Proto::Tcp, 445)],
+        });
+        assert_eq!(used(&cfg).into_iter().collect::<Vec<_>>(), [NAS]);
+
+        // Adding a new direct host rule without ports on the home's public IP is refused.
+        let mut bad = canonical_config();
+        bad.peers[2].rules.push(Rule::Host {
+            host: Host::Name(NAS.into()),
+            ports: Vec::new(),
+        });
+        let known: Resolved = [(NAS.to_string(), vec![HOME])].into();
+        let probs = problems(&bad, Some(HOME), &known);
+        assert!(
+            probs
+                .iter()
+                .any(|p| p.starts_with("peer 'sister-phone': direct rule host nas.mydomain.com")),
+            "{probs:?}"
+        );
+        let r = FakeResolver::new().answer(NAS, home_dns(), &[HOME]);
+        let err = check_save(
+            Some(&canonical_config()),
+            Some(HOME),
+            &bad,
+            Some(HOME),
+            &r,
+            &Resolved::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err[0].starts_with("peer 'sister-phone': direct rule host"),
+            "{err:?}"
+        );
+
+        // An already-existing broken direct rule doesn't block unrelated saves.
+        let mut unrelated = bad.clone();
+        unrelated.peers[0].enabled = false;
+        assert!(check_save(
+            Some(&bad),
+            Some(HOME),
+            &unrelated,
+            Some(HOME),
+            &FakeResolver::new(),
+            &known
+        )
+        .is_ok());
     }
 }

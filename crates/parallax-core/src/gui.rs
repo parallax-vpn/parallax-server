@@ -33,6 +33,7 @@ pub struct PeerAccess {
     pub tier_label: Option<String>,
     pub grants: Vec<String>,
     pub everyone_grants: Vec<String>,
+    pub direct_rules: Vec<String>,
     pub log_level: LogLevel,
     pub log_dns: bool,
     pub can_reach_gui: bool,
@@ -43,6 +44,15 @@ pub struct PeerAccess {
     pub reaches: Vec<AccessEntry>,
 }
 
+/// Where a peer's reach came from (direct peer rule, shared grant, or `everyone` grant).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccessSource {
+    Direct,
+    Grant { name: String },
+    Everyone { name: String },
+}
+
 /// One resolved destination a peer can reach.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessEntry {
@@ -51,6 +61,7 @@ pub struct AccessEntry {
     pub real: Option<String>,
     pub ports: String,
     pub mode: AccessMode,
+    pub sources: Vec<AccessSource>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +96,6 @@ pub struct TopologyGrant {
     pub id: String,
     pub name: String,
     pub everyone: bool,
-    pub direct: bool,
     pub has_gui: bool,
     pub attached_count: usize,
     pub subtitle: String,
@@ -214,12 +224,49 @@ pub fn peer_access(model: &Model<'_>, peer: &Peer) -> PeerAccess {
         })
         .unwrap_or_default();
 
+    let direct_rules: Vec<String> = peer.rules.iter().map(ToString::to_string).collect();
+
     let reaches: Vec<AccessEntry> = tier
         .map(|t| {
+            // Track provenance for each effective reach: direct rules, attached
+            // grants, and `everyone` grants.
+            let mut sources_by_reach: Vec<(crate::validate::Reach<'_>, Vec<AccessSource>)> =
+                Vec::new();
+            for rule in &peer.rules {
+                for r in model.reach_for_rule(t, rule) {
+                    record_reach_source(&mut sources_by_reach, r, AccessSource::Direct);
+                }
+            }
+            for g in &cfg.grants {
+                let src = if g.everyone {
+                    Some(AccessSource::Everyone {
+                        name: g.name.clone(),
+                    })
+                } else if peer.grants.contains(&g.name) {
+                    Some(AccessSource::Grant {
+                        name: g.name.clone(),
+                    })
+                } else {
+                    None
+                };
+                if let Some(src) = src {
+                    for rule in &g.rules {
+                        for r in model.reach_for_rule(t, rule) {
+                            record_reach_source(&mut sources_by_reach, r, src.clone());
+                        }
+                    }
+                }
+            }
+
             model
                 .reaches(t)
                 .into_iter()
                 .map(|r| {
+                    let sources = sources_by_reach
+                        .iter()
+                        .find(|(cand, _)| *cand == r)
+                        .map(|(_, srcs)| srcs.clone())
+                        .unwrap_or_default();
                     let client_net = r.client_net();
                     match r.kind {
                         ReachKind::Lan {
@@ -239,6 +286,7 @@ pub fn peer_access(model: &Model<'_>, peer: &Peer) -> PeerAccess {
                                 } else {
                                     AccessMode::Direct
                                 },
+                                sources,
                             }
                         }
                         ReachKind::HomePublic {
@@ -255,6 +303,7 @@ pub fn peer_access(model: &Model<'_>, peer: &Peer) -> PeerAccess {
                             } else {
                                 AccessMode::HomePublic
                             },
+                            sources,
                         },
                         ReachKind::Internet => AccessEntry {
                             label: r.label,
@@ -262,6 +311,7 @@ pub fn peer_access(model: &Model<'_>, peer: &Peer) -> PeerAccess {
                             real: None,
                             ports: "any".into(),
                             mode: AccessMode::Internet,
+                            sources,
                         },
                     }
                 })
@@ -280,6 +330,7 @@ pub fn peer_access(model: &Model<'_>, peer: &Peer) -> PeerAccess {
         tier_label: tier.map(crate::Tier::label),
         grants,
         everyone_grants,
+        direct_rules,
         log_level: logging::level(cfg, peer),
         log_dns: logging::dns(cfg, peer),
         can_reach_gui: active
@@ -380,7 +431,6 @@ pub fn topology(model: &Model<'_>) -> TopologyGraph {
 
     for g in &cfg.grants {
         let gid = format!("grant:{}", g.name);
-        let direct = g.name.starts_with("direct:");
         let has_gui = g.rules.contains(&Rule::Gui);
         let attached_count = cfg
             .peers
@@ -401,7 +451,6 @@ pub fn topology(model: &Model<'_>) -> TopologyGraph {
             id: gid.clone(),
             name: g.name.clone(),
             everyone: g.everyone,
-            direct,
             has_gui,
             attached_count,
             subtitle,
@@ -411,8 +460,6 @@ pub fn topology(model: &Model<'_>) -> TopologyGraph {
             if g.everyone || p.grants.contains(&g.name) {
                 let kind = if g.everyone {
                     EdgeKind::Everyone
-                } else if direct {
-                    EdgeKind::Direct
                 } else if p.transport == TransportKind::Tailscale {
                     EdgeKind::Tailscale
                 } else {
@@ -428,134 +475,33 @@ pub fn topology(model: &Model<'_>) -> TopologyGraph {
 
         let mut grant_targets = BTreeSet::new();
         for rule in &g.rules {
-            match rule {
-                Rule::AllNetworks => {
-                    for n in &cfg.networks {
-                        let tid = format!("target:network:{}", n.name);
-                        if grant_targets.insert(tid.clone()) {
-                            edges.push(TopologyEdge {
-                                from: gid.clone(),
-                                to: tid,
-                                kind: if direct {
-                                    EdgeKind::Direct
-                                } else {
-                                    EdgeKind::WireGuard
-                                },
-                            });
-                        }
-                    }
+            for (tid, kind) in rule_targets(model, rule, &mut targets_map, false) {
+                if grant_targets.insert(tid.clone()) {
+                    edges.push(TopologyEdge {
+                        from: gid.clone(),
+                        to: tid,
+                        kind,
+                    });
                 }
-                Rule::Network { name } => {
-                    let tid = format!("target:network:{name}");
-                    if grant_targets.insert(tid.clone()) {
-                        edges.push(TopologyEdge {
-                            from: gid.clone(),
-                            to: tid,
-                            kind: if direct {
-                                EdgeKind::Direct
-                            } else {
-                                EdgeKind::WireGuard
-                            },
-                        });
-                    }
-                }
-                Rule::Service { name } => {
-                    let tid = format!("target:service:{name}");
-                    if grant_targets.insert(tid.clone()) {
-                        edges.push(TopologyEdge {
-                            from: gid.clone(),
-                            to: tid,
-                            kind: if direct {
-                                EdgeKind::Direct
-                            } else {
-                                EdgeKind::Tailscale
-                            },
-                        });
-                    }
-                }
-                Rule::Host { host, ports } => {
-                    let tid = format!("target:host:{host}");
-                    targets_map
-                        .entry(tid.clone())
-                        .or_insert_with(|| TopologyTarget {
-                            id: tid.clone(),
-                            name: host.to_string(),
-                            kind: TargetKind::Host,
-                            subtitle: if ports.is_empty() {
-                                "all ports".into()
-                            } else {
-                                ports
-                                    .iter()
-                                    .map(ToString::to_string)
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            },
-                        });
-                    if grant_targets.insert(tid.clone()) {
-                        edges.push(TopologyEdge {
-                            from: gid.clone(),
-                            to: tid,
-                            kind: if direct {
-                                EdgeKind::Direct
-                            } else {
-                                EdgeKind::WireGuard
-                            },
-                        });
-                    }
-                }
-                Rule::Internet => {
-                    let tid = "target:internet".to_string();
-                    targets_map
-                        .entry(tid.clone())
-                        .or_insert_with(|| TopologyTarget {
-                            id: tid.clone(),
-                            name: "Internet".into(),
-                            kind: TargetKind::Internet,
-                            subtitle: "public WAN egress".into(),
-                        });
-                    if grant_targets.insert(tid.clone()) {
-                        edges.push(TopologyEdge {
-                            from: gid.clone(),
-                            to: tid,
-                            kind: EdgeKind::WireGuard,
-                        });
-                    }
-                }
-                Rule::PublicDns => {
-                    let tid = "target:public_dns".to_string();
-                    targets_map
-                        .entry(tid.clone())
-                        .or_insert_with(|| TopologyTarget {
-                            id: tid.clone(),
-                            name: "Public DNS".into(),
-                            kind: TargetKind::PublicDns,
-                            subtitle: cfg.server.dns.public_resolver.to_string(),
-                        });
-                    if grant_targets.insert(tid.clone()) {
-                        edges.push(TopologyEdge {
-                            from: gid.clone(),
-                            to: tid,
-                            kind: EdgeKind::WireGuard,
-                        });
-                    }
-                }
-                Rule::Gui => {
-                    let tid = "target:gui".to_string();
-                    targets_map
-                        .entry(tid.clone())
-                        .or_insert_with(|| TopologyTarget {
-                            id: tid.clone(),
-                            name: "Parallax GUI".into(),
-                            kind: TargetKind::Gui,
-                            subtitle: gui_target_subtitle(model),
-                        });
-                    if grant_targets.insert(tid.clone()) {
-                        edges.push(TopologyEdge {
-                            from: gid.clone(),
-                            to: tid,
-                            kind: EdgeKind::Gui,
-                        });
-                    }
+            }
+        }
+    }
+
+    // 1-hop direct wires from each peer's direct `peer.rules` straight to targets.
+    for p in &cfg.peers {
+        if p.rules.is_empty() {
+            continue;
+        }
+        let pid = format!("peer:{}", p.name);
+        let mut peer_targets = BTreeSet::new();
+        for rule in &p.rules {
+            for (tid, _) in rule_targets(model, rule, &mut targets_map, true) {
+                if peer_targets.insert(tid.clone()) {
+                    edges.push(TopologyEdge {
+                        from: pid.clone(),
+                        to: tid,
+                        kind: EdgeKind::Direct,
+                    });
                 }
             }
         }
@@ -566,6 +512,151 @@ pub fn topology(model: &Model<'_>) -> TopologyGraph {
         grants,
         targets: targets_map.into_values().collect(),
         edges,
+    }
+}
+
+fn rule_targets(
+    model: &Model<'_>,
+    rule: &Rule,
+    targets_map: &mut BTreeMap<String, TopologyTarget>,
+    direct: bool,
+) -> Vec<(String, EdgeKind)> {
+    let cfg = model.config();
+    match rule {
+        Rule::AllNetworks => cfg
+            .networks
+            .iter()
+            .map(|n| {
+                (
+                    format!("target:network:{}", n.name),
+                    if direct {
+                        EdgeKind::Direct
+                    } else {
+                        EdgeKind::WireGuard
+                    },
+                )
+            })
+            .collect(),
+        Rule::Network { name } => vec![(
+            format!("target:network:{name}"),
+            if direct {
+                EdgeKind::Direct
+            } else {
+                EdgeKind::WireGuard
+            },
+        )],
+        Rule::Service { name } => vec![(
+            format!("target:service:{name}"),
+            if direct {
+                EdgeKind::Direct
+            } else {
+                EdgeKind::Tailscale
+            },
+        )],
+        Rule::Host { host, ports } => {
+            let (tid, subtitle) = if ports.is_empty() {
+                (format!("target:host:{host}"), "all ports".to_string())
+            } else {
+                let ports_list = ports
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let ports_key = ports
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (format!("target:host:{host}:{ports_key}"), ports_list)
+            };
+            targets_map
+                .entry(tid.clone())
+                .or_insert_with(|| TopologyTarget {
+                    id: tid.clone(),
+                    name: host.to_string(),
+                    kind: TargetKind::Host,
+                    subtitle,
+                });
+            vec![(
+                tid,
+                if direct {
+                    EdgeKind::Direct
+                } else {
+                    EdgeKind::WireGuard
+                },
+            )]
+        }
+        Rule::Internet => {
+            let tid = "target:internet".to_string();
+            targets_map
+                .entry(tid.clone())
+                .or_insert_with(|| TopologyTarget {
+                    id: tid.clone(),
+                    name: "Internet".into(),
+                    kind: TargetKind::Internet,
+                    subtitle: "public WAN egress".into(),
+                });
+            vec![(
+                tid,
+                if direct {
+                    EdgeKind::Direct
+                } else {
+                    EdgeKind::WireGuard
+                },
+            )]
+        }
+        Rule::PublicDns => {
+            let tid = "target:public_dns".to_string();
+            targets_map
+                .entry(tid.clone())
+                .or_insert_with(|| TopologyTarget {
+                    id: tid.clone(),
+                    name: "Public DNS".into(),
+                    kind: TargetKind::PublicDns,
+                    subtitle: cfg.server.dns.public_resolver.to_string(),
+                });
+            vec![(
+                tid,
+                if direct {
+                    EdgeKind::Direct
+                } else {
+                    EdgeKind::WireGuard
+                },
+            )]
+        }
+        Rule::Gui => {
+            let tid = "target:gui".to_string();
+            targets_map
+                .entry(tid.clone())
+                .or_insert_with(|| TopologyTarget {
+                    id: tid.clone(),
+                    name: "Parallax GUI".into(),
+                    kind: TargetKind::Gui,
+                    subtitle: gui_target_subtitle(model),
+                });
+            vec![(
+                tid,
+                if direct {
+                    EdgeKind::Direct
+                } else {
+                    EdgeKind::Gui
+                },
+            )]
+        }
+    }
+}
+
+fn record_reach_source<'a>(
+    sources_by_reach: &mut Vec<(crate::validate::Reach<'a>, Vec<AccessSource>)>,
+    reach: crate::validate::Reach<'a>,
+    src: AccessSource,
+) {
+    if let Some((_, srcs)) = sources_by_reach.iter_mut().find(|(r, _)| *r == reach) {
+        if !srcs.contains(&src) {
+            srcs.push(src);
+        }
+    } else {
+        sources_by_reach.push((reach, vec![src]));
     }
 }
 
@@ -1172,6 +1263,7 @@ mod tests {
             name: "ts-admin".into(),
             transport: TransportKind::Tailscale,
             grants: vec!["personal".into()],
+            rules: Vec::new(),
             enabled: true,
             expires: None,
             log: None,
@@ -1212,6 +1304,7 @@ mod tests {
             name: "ts-phone".into(),
             transport: TransportKind::Tailscale,
             grants: vec!["personal".into()],
+            rules: Vec::new(),
             enabled: true,
             expires: None,
             log: None,
@@ -1299,5 +1392,87 @@ mod tests {
             fw_diff.contains("-    100.64.0.10") || fw_diff.contains("100.64.0.10"),
             "expected stale Headscale node removed on server_url change: {fw_diff}"
         );
+    }
+
+    #[test]
+    fn topology_emits_one_hop_direct_edges_and_provenance() {
+        let mut cfg = canonical_config();
+        cfg.server.gui.listen = Ipv4Addr::new(192, 168, 1, 5);
+        // Add an `everyone` grant and direct rules on sister-phone, including
+        // an inline host rule shared with `personal` to test deduplication.
+        cfg.grants.push(crate::model::Grant {
+            name: "shared-dns".into(),
+            everyone: true,
+            log: None,
+            log_dns: None,
+            rules: vec![Rule::PublicDns],
+        });
+        let smb: Rule = "host:192.168.1.9:445/tcp".parse().unwrap();
+        let ssh: Rule = "host:192.168.1.9:22/tcp".parse().unwrap();
+        cfg.grants[0].rules.push(smb.clone());
+        cfg.peers[2].rules = vec![smb, ssh, Rule::Gui];
+
+        let model = Model::resolve(&cfg, today()).unwrap();
+        let access = peer_access_list(&model);
+        let sister = access.iter().find(|p| p.peer == "sister-phone").unwrap();
+        assert!(sister.can_reach_gui);
+        assert_eq!(
+            sister.direct_rules,
+            ["host:192.168.1.9:445/tcp", "host:192.168.1.9:22/tcp", "gui"]
+        );
+        let immich = sister
+            .reaches
+            .iter()
+            .find(|r| r.label == "service immich")
+            .unwrap();
+        assert_eq!(
+            immich.sources,
+            [AccessSource::Grant {
+                name: "family".into()
+            }]
+        );
+        let host_reach = sister
+            .reaches
+            .iter()
+            .find(|r| r.ports == "445/tcp")
+            .unwrap();
+        assert_eq!(host_reach.sources, [AccessSource::Direct]);
+
+        let graph = topology(&model);
+        // 1-hop direct edges from peer:sister-phone straight to targets.
+        assert!(graph.edges.iter().any(|e| {
+            e.from == "peer:sister-phone"
+                && e.to == "target:host:192.168.1.9:445/tcp"
+                && e.kind == EdgeKind::Direct
+        }));
+        assert!(graph.edges.iter().any(|e| {
+            e.from == "peer:sister-phone"
+                && e.to == "target:host:192.168.1.9:22/tcp"
+                && e.kind == EdgeKind::Direct
+        }));
+        assert!(graph.edges.iter().any(|e| {
+            e.from == "peer:sister-phone" && e.to == "target:gui" && e.kind == EdgeKind::Direct
+        }));
+        // Same host+ports across grant and peer shares one target node; distinct
+        // port set on same host gets its own node.
+        let smb_targets = graph
+            .targets
+            .iter()
+            .filter(|t| t.id == "target:host:192.168.1.9:445/tcp")
+            .count();
+        let ssh_targets = graph
+            .targets
+            .iter()
+            .filter(|t| t.id == "target:host:192.168.1.9:22/tcp")
+            .count();
+        assert_eq!(smb_targets, 1);
+        assert_eq!(ssh_targets, 1);
+
+        // Peer.rules TOML round-trip: empty omitted, non-empty preserved.
+        let toml = cfg.to_toml().unwrap();
+        let parsed = Config::from_toml(&toml).unwrap();
+        assert_eq!(parsed, cfg);
+        let canonical_toml = canonical_config().to_toml().unwrap();
+        assert!(!canonical_toml.contains("peer.rules"));
     }
 }

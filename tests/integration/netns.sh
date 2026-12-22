@@ -1403,6 +1403,29 @@ rules = [{ kind = "host", host = "192.168.1.5", ports = ["8080/tcp"] }]\
         || fail "(s) guest's client config changed with its grants"
     pass "(s) grant and peer grants commands change access on return; refused ones change nothing"
 
+    # (s2) direct peer rules (ADR 0020): a peer with zero shared grants and only direct
+    # `peer.rules` reaches its allowed host:port and is blocked from everything else;
+    # promoting its direct rules to a shared grant preserves connectivity seamlessly.
+    g peer grants guest set
+    [ "$(web $GUEST)" = BLOCKED ] || fail "(s2) guest reached 8080 with no grants or rules"
+    [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] \
+        || fail "(s2) guest reached immich with no grants or rules"
+    g peer rules guest add host:192.168.1.5:8080/tcp
+    [ "$(web $GUEST)" = home-other ] || fail "(s2) direct-only guest -> 8080"
+    [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] \
+        || fail "(s2) direct-only guest reached ungranted immich"
+    [ "$(curl_as $GUEST http://198.18.1.1:9090/)" = BLOCKED ] \
+        || fail "(s2) direct-only guest reached ungranted gateway port"
+    g peer promote guest --grant direct-web --attach friend
+    [ "$(web $GUEST)" = home-other ] || fail "(s2) guest lost 8080 after promote"
+    [ "$(web $FRIEND)" = home-other ] || fail "(s2) friend missed promoted grant"
+    g grant remove direct-web --force
+    g peer grants guest set family
+    [ "$(web $GUEST)" = BLOCKED ] || fail "(s2) guest kept promoted grant after remove"
+    [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] \
+        || fail "(s2) guest lost family after restore"
+    pass "(s2) direct-only peer rules enforce host:port isolation and promote seamlessly to a shared grant"
+
     # (t) activity logging: off, the firewall has no logging rules; levels set by grant
     # and by peer record what each level covers (guest at `blocked`: its blocked
     # attempts, not its connections; laptop at `detailed`: connections and their bytes),

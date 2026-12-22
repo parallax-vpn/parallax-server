@@ -4,7 +4,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use parallax_core::gui::{self, AccessMode, EdgeKind, TargetKind};
+use parallax_core::gui::{self, AccessMode, AccessSource, EdgeKind, TargetKind};
 use parallax_core::model::{FirewallBackend, TransportKind};
 use parallax_core::Model;
 
@@ -195,7 +195,6 @@ pub fn build_snapshot(view: &SnapshotView) -> Result<DashboardSnapshot, String> 
             GrantRow {
                 name: g.name.clone(),
                 everyone: g.everyone,
-                direct: g.name.starts_with("direct:"),
                 has_gui: g.rules.contains(&parallax_core::Rule::Gui),
                 log: g.log.map(|l| format!("{l:?}").to_ascii_lowercase()),
                 log_dns: g.log_dns,
@@ -221,6 +220,7 @@ pub fn build_snapshot(view: &SnapshotView) -> Result<DashboardSnapshot, String> 
             tier_label: pa.tier_label,
             grants: pa.grants,
             everyone_grants: pa.everyone_grants,
+            direct_rules: pa.direct_rules,
             log_level: format!("{:?}", pa.log_level).to_ascii_lowercase(),
             log_dns: pa.log_dns,
             can_reach_gui: pa.can_reach_gui,
@@ -242,6 +242,15 @@ pub fn build_snapshot(view: &SnapshotView) -> Result<DashboardSnapshot, String> 
                         AccessMode::HomePublic => "public".into(),
                         AccessMode::Internet => "internet".into(),
                     },
+                    sources: r
+                        .sources
+                        .into_iter()
+                        .map(|s| match s {
+                            AccessSource::Direct => "direct".into(),
+                            AccessSource::Grant { name } => format!("via {name}"),
+                            AccessSource::Everyone { name } => format!("via everyone: {name}"),
+                        })
+                        .collect(),
                 })
                 .collect(),
         })
@@ -297,7 +306,6 @@ pub fn build_snapshot(view: &SnapshotView) -> Result<DashboardSnapshot, String> 
                 id: g.id,
                 name: g.name,
                 everyone: g.everyone,
-                direct: g.direct,
                 has_gui: g.has_gui,
                 attached_count: g.attached_count,
                 subtitle: g.subtitle,

@@ -49,15 +49,13 @@ pub fn TopologyPanel(
     let peer_idx = |id: &str| topology.peers.iter().position(|p| p.id == id);
     let target_idx = |id: &str| topology.targets.iter().position(|t| t.id == id);
     let row_y = |i: usize| (i as i32) * STEP + HALF;
-    let is_direct = |id: &str| topology.grants.iter().any(|g| g.id == id && g.direct);
 
     // Each shared grant sits in the lane level with the middle of what it joins, pushed down so no two
-    // overlap. Direct grants get no pill: their wires run straight from peer to target.
+    // overlap. Direct peer rules run straight from peer to target in 1 hop.
     let mut hubs: Vec<(usize, i32)> = topology
         .grants
         .iter()
         .enumerate()
-        .filter(|(_, g)| !g.direct)
         .map(|(gi, g)| {
             let ys: Vec<i32> = topology
                 .edges
@@ -103,30 +101,22 @@ pub fn TopologyPanel(
     // (path, colour, lit, dim, dash pattern)
     let mut wires: Vec<(String, &'static str, bool, bool, &'static str)> = Vec::new();
     for e in &topology.edges {
-        if is_direct(&e.to) {
-            // peer -> direct grant -> each of its targets, drawn as one wire per target
-            let Some(pi) = peer_idx(&e.from) else {
-                continue;
-            };
-            for e2 in topology.edges.iter().filter(|e2| e2.from == e.to) {
-                let Some(ti) = target_idx(&e2.to) else {
-                    continue;
-                };
-                let (y1, y2) = (row_y(pi), row_y(ti));
-                let (lit, dim) = lit_dim(&[&e.from, &e.to, &e2.to]);
-                let mid = LANE_W / 2;
-                wires.push((
-                    format!("M 0 {y1} C {mid} {y1}, {mid} {y2}, {LANE_W} {y2}"),
-                    if lit {
-                        wire_color(true)
-                    } else {
-                        "var(--px-wg)"
-                    },
-                    lit,
-                    dim,
-                    "1.5 4.5",
-                ));
-            }
+        if let (Some(pi), Some(ti)) = (peer_idx(&e.from), target_idx(&e.to)) {
+            // 1-hop direct wire from peer.rules straight to target
+            let (y1, y2) = (row_y(pi), row_y(ti));
+            let (lit, dim) = lit_dim(&[&e.from, &e.to]);
+            let mid = LANE_W / 2;
+            wires.push((
+                format!("M 0 {y1} C {mid} {y1}, {mid} {y2}, {LANE_W} {y2}"),
+                if lit {
+                    wire_color(true)
+                } else {
+                    "var(--px-wg)"
+                },
+                lit,
+                dim,
+                "1.5 4.5",
+            ));
         } else if let (Some(pi), Some(gy)) = (peer_idx(&e.from), hub_y(&e.to)) {
             let y1 = row_y(pi);
             let c = HUB_X0 / 2;
@@ -152,7 +142,7 @@ pub fn TopologyPanel(
             ));
         }
     }
-    let shared_count = topology.grants.iter().filter(|g| !g.direct).count();
+    let shared_count = topology.grants.len();
 
     let trace_summary = selected_node
         .as_deref()
@@ -325,8 +315,6 @@ pub fn TopologyPanel(
                                         "border-px-crimson bg-px-crimson-soft"
                                     } else if is_linked {
                                         "border-px-crimson-ring bg-px-elevated"
-                                    } else if g.direct {
-                                        "border-dashed border-px-amber bg-px-surface hover:bg-px-hover"
                                     } else {
                                         "border-px-border bg-px-elevated hover:border-px-border-strong"
                                     };
@@ -347,8 +335,6 @@ pub fn TopologyPanel(
                                                         span { class: "px-tag", "GUI" }
                                                     } else if g.everyone {
                                                         span { class: "px-tag", "everyone" }
-                                                    } else if g.direct {
-                                                        span { class: "px-tag", "direct" }
                                                     } else {
                                                         span { class: "px-tag", "{g.attached_count} peer(s)" }
                                                     }
