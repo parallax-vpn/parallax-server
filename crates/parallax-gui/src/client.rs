@@ -621,8 +621,9 @@ pub fn measure_element_rect_by_id(id: &str) -> Option<(f64, f64, f64, f64)> {
 }
 
 /// True when keyboard focus is currently inside a text input, textarea, select,
-/// or contenteditable element so canvas shortcuts don't hijack typing.
-pub fn is_text_input_focused() -> bool {
+/// button, link, or other interactive control so canvas shortcuts (especially
+/// `Space`) never hijack typing or native button activation.
+pub fn is_interactive_element_focused() -> bool {
     let Some(el) = web_sys::window()
         .and_then(|w| w.document())
         .and_then(|d| d.active_element())
@@ -633,9 +634,20 @@ pub fn is_text_input_focused() -> bool {
     if tag.eq_ignore_ascii_case("INPUT")
         || tag.eq_ignore_ascii_case("TEXTAREA")
         || tag.eq_ignore_ascii_case("SELECT")
+        || tag.eq_ignore_ascii_case("BUTTON")
+        || tag.eq_ignore_ascii_case("A")
+        || tag.eq_ignore_ascii_case("SUMMARY")
     {
         return true;
     }
-    el.get_attribute("contenteditable")
+    if el
+        .get_attribute("contenteditable")
         .is_some_and(|v| v != "false")
+    {
+        return true;
+    }
+    matches!(
+        el.get_attribute("role").as_deref(),
+        Some("button" | "tab" | "menuitem" | "combobox" | "textbox" | "checkbox" | "switch")
+    )
 }

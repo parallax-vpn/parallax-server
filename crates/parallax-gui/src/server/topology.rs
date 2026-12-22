@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use parallax_core::{grants, gui, Config, Error as CoreError, Rule};
 use parallax_store::gui_workspace::{
-    validate_color, validate_tags, LayoutOrientation, PeerMeta, TopologyLayout, TopologyView,
+    BulkMetaOutcome, ColorPatch, LayoutOrientation, PeerMeta, TopologyLayout, TopologyView,
 };
 use parallax_store::Error as StoreError;
 
@@ -148,14 +148,9 @@ fn find_matching_rules(
     rules: &[Rule],
     target_id: &str,
 ) -> Result<Vec<Rule>, (StatusCode, String)> {
-    let matched: Vec<Rule> = rules
-        .iter()
-        .filter(|r| gui::rule_target_id(r) == target_id)
-        .cloned()
-        .collect();
-    if !matched.is_empty() {
-        return Ok(matched);
-    }
+    // Check `all_networks` BEFORE allowing a per-network cut so an operator
+    // never removes `network:<name>` only for `all_networks` to leave access
+    // intact silently.
     if let Some(net) = target_id.strip_prefix("target:network:") {
         if rules.contains(&Rule::AllNetworks) {
             return Err((
@@ -165,6 +160,14 @@ fn find_matching_rules(
                 ),
             ));
         }
+    }
+    let matched: Vec<Rule> = rules
+        .iter()
+        .filter(|r| gui::rule_target_id(r) == target_id)
+        .cloned()
+        .collect();
+    if !matched.is_empty() {
+        return Ok(matched);
     }
     Err((
         StatusCode::BAD_REQUEST,
@@ -319,14 +322,11 @@ fn apply_attach_grant_peers(cfg: &mut Config, req: &AttachGrantPeersRequest) -> 
             "select at least one peer to attach".into(),
         ));
     }
-    grants::attach(cfg, &req.grant, &req.peers).map_err(core_err)?;
+    let added = grants::attach(cfg, &req.grant, &req.peers).map_err(core_err)?;
+    let count = added.added.len();
     Ok((
-        req.peers.clone(),
-        format!(
-            "Attach shared grant '{}' to {} peer(s)",
-            req.grant,
-            req.peers.len()
-        ),
+        added.added,
+        format!("Attach shared grant '{}' to {count} peer(s)", req.grant),
     ))
 }
 
@@ -580,72 +580,37 @@ pub(crate) async fn api_bulk_peer_meta(
     if let Err(resp) = require_auth(&state, &headers).await {
         return resp;
     }
-    if body.peers.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "select at least one peer");
+    let trimmed_color = body
+        .color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if body.clear_color && trimmed_color.is_some() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "cannot both set and clear peer color in the same request",
+        );
     }
-    if let Some(Some(c)) = &body.color {
-        if let Err(e) = validate_color(c) {
-            return store_err(e);
-        }
-    }
-    let add_tags = match validate_tags(&body.add_tags) {
-        Ok(t) => t,
-        Err(e) => return store_err(e),
-    };
-    let remove_tags = match validate_tags(&body.remove_tags) {
-        Ok(t) => t,
-        Err(e) => return store_err(e),
-    };
-
-    // Validate every named peer exists before mutating any row.
-    if let Some(view) = state.backend.snapshot() {
-        for name in &body.peers {
-            if view.config.peer(name).is_none() {
-                return json_error(StatusCode::NOT_FOUND, format!("peer '{name}' not found"));
-            }
-        }
-    }
-
-    let current = match state.workspace.peer_meta().await {
-        Ok(all) => to_peer_meta_map(all),
-        Err(e) => return store_err(e),
+    let color_patch = if body.clear_color {
+        ColorPatch::Clear
+    } else if let Some(c) = trimmed_color {
+        ColorPatch::Set(c)
+    } else {
+        ColorPatch::Keep
     };
 
-    let mut seen = std::collections::BTreeSet::new();
-    for peer in &body.peers {
-        if !seen.insert(peer.as_str()) {
-            continue;
+    match state
+        .workspace
+        .bulk_update_peer_meta(&body.peers, color_patch, &body.add_tags, &body.remove_tags)
+        .await
+    {
+        Ok(BulkMetaOutcome::Updated) => match state.workspace.peer_meta().await {
+            Ok(all) => with_security(Json(to_peer_meta_map(all)).into_response(), "no-store"),
+            Err(e) => store_err(e),
+        },
+        Ok(BulkMetaOutcome::MissingPeer(peer)) => {
+            json_error(StatusCode::NOT_FOUND, format!("peer '{peer}' not found"))
         }
-        let existing = current.get(peer).cloned().unwrap_or_default();
-        let next_color = match &body.color {
-            Some(c) => c.as_deref().filter(|s| !s.trim().is_empty()),
-            None => existing.color.as_deref(),
-        };
-        let mut next_tags: Vec<String> = existing
-            .tags
-            .into_iter()
-            .filter(|t| !remove_tags.contains(t))
-            .collect();
-        for t in &add_tags {
-            if !next_tags.contains(t) {
-                next_tags.push(t.clone());
-            }
-        }
-        match state
-            .workspace
-            .set_peer_meta(peer, next_color, &next_tags)
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                return json_error(StatusCode::NOT_FOUND, format!("peer '{peer}' not found"));
-            }
-            Err(e) => return store_err(e),
-        }
-    }
-
-    match state.workspace.peer_meta().await {
-        Ok(all) => with_security(Json(to_peer_meta_map(all)).into_response(), "no-store"),
         Err(e) => store_err(e),
     }
 }
@@ -670,6 +635,20 @@ pub(crate) async fn api_upsert_view(
 ) -> Response {
     if let Err(resp) = require_auth(&state, &headers).await {
         return resp;
+    }
+    if !body.filter.is_object() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "saved view filter must be a JSON object",
+        );
+    }
+    if serde_json::from_value::<crate::ui::topology::layout::TopologyFilter>(body.filter.clone())
+        .is_err()
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "saved view filter contains invalid field types",
+        );
     }
     let filter_json = match serde_json::to_string(&body.filter) {
         Ok(s) => s,
@@ -728,6 +707,25 @@ pub(crate) async fn api_upsert_layout(
         Ok(o) => o,
         Err(e) => return store_err(e),
     };
+    let Some(pos_map) = body.positions.as_object() else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "saved layout positions must be a JSON object",
+        );
+    };
+    for (node_id, val) in pos_map {
+        let valid_pair = val.as_array().is_some_and(|arr| {
+            arr.len() == 2
+                && arr[0].as_f64().is_some_and(f64::is_finite)
+                && arr[1].as_f64().is_some_and(f64::is_finite)
+        });
+        if !valid_pair {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("layout position for '{node_id}' must be a finite [x, y] pair"),
+            );
+        }
+    }
     let positions_json = match serde_json::to_string(&body.positions) {
         Ok(s) => s,
         Err(e) => {

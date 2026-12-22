@@ -1946,6 +1946,88 @@ mod tests {
         assert_eq!(meta["sister-phone"].color.as_deref(), Some("rose"));
         assert_eq!(meta["sister-phone"].tags, vec!["family"]);
 
+        // Bulk clear_color: true clears color while preserving tags; color + clear_color -> 400.
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/peers/meta/bulk")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"peers":["laptop"],"color":"sky","clear_color":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/peers/meta/bulk")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"peers":["laptop"],"clear_color":true}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let meta: PeerMetaMap = serde_json::from_str(&body).unwrap();
+        assert_eq!(meta["laptop"].color, None);
+        assert_eq!(meta["laptop"].tags, vec!["personal", "family"]);
+
+        // Atomic bulk failure: fill `router` to 16 tags, then bulk-tag `laptop` + `router` -> 400
+        // and `laptop` must remain untouched.
+        let sixteen_json = serde_json::json!({
+            "peer": "router",
+            "color": "amber",
+            "tags": (1..=16).map(|i| format!("t{i}")).collect::<Vec<_>>()
+        })
+        .to_string();
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/peers/meta")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(sixteen_json))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/peers/meta/bulk")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"peers":["laptop","router"],"color":"emerald","add_tags":["t17"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .uri("/api/workspace")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let ws_after_err: TopologyWorkspaceDto = serde_json::from_str(&body).unwrap();
+        assert_eq!(ws_after_err.peer_meta["laptop"].color, None);
+        assert!(!ws_after_err.peer_meta["laptop"]
+            .tags
+            .contains(&"t17".to_string()));
+
         // Saved views CRUD: 400 non-object filter, 200 upsert, 404 missing delete.
         let (st, _, _) = call(
             &mut app,
@@ -1993,6 +2075,21 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/workspace/layouts")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"name":"BadPos","orientation":"vertical","positions":{"peer:laptop":"oops"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
         let (st, _, body) = call(
             &mut app,
             Request::builder()
@@ -2023,7 +2120,7 @@ mod tests {
         let ws: TopologyWorkspaceDto = serde_json::from_str(&body).unwrap();
         assert_eq!(ws.views.len(), 1);
         assert_eq!(ws.layouts.len(), 1);
-        assert_eq!(ws.peer_meta.len(), 2);
+        assert_eq!(ws.peer_meta.len(), 3);
 
         // Delete views & layouts, then confirm second delete returns 404.
         let (st, _, _) = call(
@@ -2086,18 +2183,48 @@ mod tests {
 
         let (_dir, mut app, cookie) = authed_test_app("parallax-gui-topo-mut", cfg, 10).await;
 
-        // 401 unauthenticated and 403 CSRF on mutation routes.
-        for uri in [
-            "/api/topology/wire/plan",
-            "/api/topology/wire",
-            "/api/topology/unwire/plan",
-            "/api/topology/unwire",
-            "/api/peers/access/copy/plan",
-            "/api/peers/access/copy",
-            "/api/peers/rules/promote/plan",
-            "/api/peers/rules/promote",
-            "/api/peers/grants/attach/plan",
-            "/api/peers/grants/attach",
+        // Strict 401 unauthenticated (with valid JSON payloads) and 403 CSRF on mutation routes.
+        for (uri, valid_body) in [
+            (
+                "/api/topology/wire/plan",
+                r#"{"revision":10,"from":{"kind":"peer","name":"sister-phone"},"to":{"kind":"public_dns"}}"#,
+            ),
+            (
+                "/api/topology/wire",
+                r#"{"revision":10,"from":{"kind":"peer","name":"sister-phone"},"to":{"kind":"public_dns"}}"#,
+            ),
+            (
+                "/api/topology/unwire/plan",
+                r#"{"revision":10,"from":"peer:sister-phone","to":"grant:family"}"#,
+            ),
+            (
+                "/api/topology/unwire",
+                r#"{"revision":10,"from":"peer:sister-phone","to":"grant:family"}"#,
+            ),
+            (
+                "/api/peers/access/copy/plan",
+                r#"{"revision":10,"from_peer":"laptop","to_peer":"sister-phone"}"#,
+            ),
+            (
+                "/api/peers/access/copy",
+                r#"{"revision":10,"from_peer":"laptop","to_peer":"sister-phone"}"#,
+            ),
+            (
+                "/api/peers/rules/promote/plan",
+                r#"{"revision":10,"peer":"sister-phone","grant_name":"new-g"}"#,
+            ),
+            (
+                "/api/peers/rules/promote",
+                r#"{"revision":10,"peer":"sister-phone","grant_name":"new-g"}"#,
+            ),
+            (
+                "/api/peers/grants/attach/plan",
+                r#"{"revision":10,"grant":"family","peers":["laptop"]}"#,
+            ),
+            (
+                "/api/peers/grants/attach",
+                r#"{"revision":10,"grant":"family","peers":["laptop"]}"#,
+            ),
         ] {
             let (st, _, _) = call(
                 &mut app,
@@ -2105,14 +2232,11 @@ mod tests {
                     .method("POST")
                     .uri(uri)
                     .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from("{}"))
+                    .body(Body::from(valid_body))
                     .unwrap(),
             )
             .await;
-            assert!(
-                st == StatusCode::UNAUTHORIZED || st == StatusCode::UNPROCESSABLE_ENTITY,
-                "unauth {uri}: got {st}"
-            );
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "unauth {uri}");
             let (st, _, _) = call(
                 &mut app,
                 Request::builder()
@@ -2122,7 +2246,7 @@ mod tests {
                     .header(CONTENT_TYPE, "application/json")
                     .header(HOST, "127.0.0.1:20568")
                     .header(ORIGIN, "https://evil.example")
-                    .body(Body::from("{}"))
+                    .body(Body::from(valid_body))
                     .unwrap(),
             )
             .await;
@@ -2383,5 +2507,87 @@ mod tests {
                 .revision,
             15
         );
+
+        // 7. Non-canonical host ports (`53` and `445/tcp,80/tcp`) round-trip through
+        // snapshot `direct_rule_targets` and unwire cleanly (rev 15 -> 16 -> 17).
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/topology/wire")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"revision":15,"from":{"kind":"peer","name":"laptop"},"to":{"kind":"host","host":"192.168.1.9","ports":["445/tcp","80/tcp","53"]}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<SaveApplyResponse>(&body)
+                .unwrap()
+                .revision,
+            16
+        );
+
+        let (st, _, snap_body) = call(
+            &mut app,
+            Request::builder()
+                .uri("/api/snapshot")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let snap: DashboardSnapshot = serde_json::from_str(&snap_body).unwrap();
+        let laptop = snap.peers.iter().find(|p| p.name == "laptop").unwrap();
+        assert_eq!(laptop.direct_rule_targets.len(), 1);
+        let canonical_tid = &laptop.direct_rule_targets[0];
+        assert!(canonical_tid.contains("53/tcp"), "{canonical_tid}");
+        assert!(canonical_tid.contains("53/udp"), "{canonical_tid}");
+
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/topology/unwire")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "revision": 16,
+                        "from": "peer:laptop",
+                        "to": canonical_tid,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<SaveApplyResponse>(&body)
+                .unwrap()
+                .revision,
+            17
+        );
+
+        // 8. Cutting a single network wire when `all_networks` is present is refused (400).
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/topology/unwire/plan")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"revision":17,"from":"grant:personal","to":"target:network:home"}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
     }
 }

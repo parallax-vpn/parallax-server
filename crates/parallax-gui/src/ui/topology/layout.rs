@@ -192,21 +192,19 @@ impl TopologyFilter {
         n
     }
 
-    pub fn from_json(val: &serde_json::Value) -> Self {
-        serde_json::from_value::<Self>(val.clone())
-            .map(|mut f| {
-                if f.transport.is_empty() {
-                    f.transport = "all".into();
-                }
-                if f.grant_kind.is_empty() {
-                    f.grant_kind = "all".into();
-                }
-                if f.target_kind.is_empty() {
-                    f.target_kind = "all".into();
-                }
-                f
-            })
-            .unwrap_or_default()
+    pub fn try_from_json(val: &serde_json::Value) -> Result<Self, String> {
+        let mut f = serde_json::from_value::<Self>(val.clone())
+            .map_err(|e| format!("saved view filter could not be parsed: {e}"))?;
+        if f.transport.is_empty() {
+            f.transport = default_all();
+        }
+        if f.grant_kind.is_empty() {
+            f.grant_kind = default_all();
+        }
+        if f.target_kind.is_empty() {
+            f.target_kind = default_all();
+        }
+        Ok(f)
     }
 }
 
@@ -667,14 +665,14 @@ pub fn rects_intersect(a: Rect, b: Rect) -> bool {
 }
 
 /// Align selected nodes along a shared horizontal row or vertical column,
-/// evenly spacing them without overlaps.
+/// returning ONLY the updated positions of the selected nodes so callers can
+/// merge them into existing overrides without losing hidden nodes' coordinates.
 pub fn align_selection(
     rects: &BTreeMap<String, Rect>,
     selected: &HashSet<String>,
     axis: AlignAxis,
 ) -> BTreeMap<String, (f64, f64)> {
-    let mut out: BTreeMap<String, (f64, f64)> =
-        rects.iter().map(|(k, r)| (k.clone(), (r.x, r.y))).collect();
+    let mut out: BTreeMap<String, (f64, f64)> = BTreeMap::new();
     if selected.len() < 2 {
         return out;
     }

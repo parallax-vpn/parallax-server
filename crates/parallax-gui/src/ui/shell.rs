@@ -350,6 +350,35 @@ pub fn AppShell(
     // (only the browser build reads it back here; the server render just provides it)
     #[allow(unused_mut, unused_variables)]
     let mut peer_icons = use_context_provider(|| Signal::new(crate::types::PeerIcons::new()));
+    #[allow(unused_mut, unused_variables)]
+    let mut topo_ws = use_signal(crate::types::TopologyWorkspaceDto::default);
+    #[allow(unused_mut, unused_variables)]
+    let mut topo_ws_loaded = use_signal(|| false);
+    #[allow(unused_mut, unused_variables)]
+    let mut topo_ws_err = use_signal(|| Option::<String>::None);
+    let reload_topo_ws = Callback::new(move |()| {
+        #[cfg(feature = "web")]
+        spawn(async move {
+            topo_ws_err.set(None);
+            match crate::client::get_json::<crate::types::TopologyWorkspaceDto>("/api/workspace")
+                .await
+            {
+                Ok(ws) => {
+                    topo_ws.set(ws);
+                    topo_ws_loaded.set(true);
+                }
+                Err(e) => {
+                    topo_ws_err.set(Some(e.message));
+                }
+            }
+        });
+    });
+    use_context_provider(|| super::topology::TopologyWorkspaceCtx {
+        data: topo_ws,
+        loaded: topo_ws_loaded,
+        error: topo_ws_err,
+        reload: reload_topo_ws,
+    });
     #[allow(unused_mut)]
     let mut logs_loading = use_signal(|| false);
     #[allow(unused_mut)]
@@ -1224,6 +1253,7 @@ pub fn AppShell(
                         {
                             peer_icons.set(icons);
                         }
+                        reload_topo_ws.call(());
                         for filter in workspace.peek().visible_log_filters() {
                             fetch_logs((!filter.is_empty()).then_some(filter));
                         }
@@ -1361,6 +1391,7 @@ pub fn AppShell(
                             {
                                 icons_sig.set(fresh_icons);
                             }
+                            reload_topo_ws.call(());
                             let filters = ws_sig.peek().visible_log_filters();
                             for peer in filters {
                                 let fseq = log_seqs_sig
@@ -1549,6 +1580,7 @@ pub fn AppShell(
                             {
                                 peer_icons.set(icons);
                             }
+                            reload_topo_ws.call(());
                             for filter in workspace.peek().visible_log_filters() {
                                 fetch_logs((!filter.is_empty()).then_some(filter));
                             }
@@ -3157,6 +3189,7 @@ fn PaneViewBody(
         }
         NavView::Topology => rsx! {
             TopologyPanel {
+                key: "topo-{tab.id}",
                 snap,
                 selected_node: tab.selected_node.clone(),
                 on_select: move |id| on_select_node.call((pane_id, id)),

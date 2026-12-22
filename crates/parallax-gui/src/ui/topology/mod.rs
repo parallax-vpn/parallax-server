@@ -16,11 +16,12 @@ use dioxus::prelude::*;
 
 use crate::types::{
     AttachGrantPeersRequest, BulkPeerMetaRequest, CopyPeerAccessRequest, DashboardSnapshot,
-    PeerIcons, PeerMetaMap, PromotePeerRulesRequest, SavedLayoutDto, SavedViewDto,
-    TopologyPlanResponse, TopologyUnwireRequest, TopologyWireRequest, WireEndpoint, WireTarget,
+    PeerIcons, PromotePeerRulesRequest, SavedLayoutDto, SavedViewDto, TopoEdge,
+    TopologyPlanResponse, TopologyUnwireRequest, TopologyWireRequest, TopologyWorkspaceDto,
+    WireEndpoint, WireTarget,
 };
 #[cfg(feature = "web")]
-use crate::types::{SaveLayoutRequest, SaveViewRequest, SetPeerMetaRequest, TopologyWorkspaceDto};
+use crate::types::{PeerMetaMap, SaveApplyResponse, SaveLayoutRequest, SaveViewRequest};
 
 use super::components::{ActionButton, AlertKind, ButtonVariant, InlineAlert, ModalShell};
 use super::plan_modal::PlanApplyModal;
@@ -72,6 +73,16 @@ struct PendingPlan {
 #[derive(Clone, Copy, Debug)]
 pub struct SnapshotRefresh(pub Callback<()>);
 
+/// Shared GUI topology workspace context provided by `shell.rs` so all open
+/// panes and mobile/desktop mounts share one consistent workspace store.
+#[derive(Clone, Copy, Debug)]
+pub struct TopologyWorkspaceCtx {
+    pub data: Signal<TopologyWorkspaceDto>,
+    pub loaded: Signal<bool>,
+    pub error: Signal<Option<String>>,
+    pub reload: Callback<()>,
+}
+
 #[component]
 pub fn TopologyPanel(
     snap: DashboardSnapshot,
@@ -83,26 +94,48 @@ pub fn TopologyPanel(
     #[allow(unused_mut)]
     let mut peer_icons = use_context::<Signal<PeerIcons>>();
     let snapshot_refresh = try_use_context::<SnapshotRefresh>();
+    let fallback_ws = use_signal(TopologyWorkspaceDto::default);
+    let fallback_loaded = use_signal(|| false);
+    let fallback_err = use_signal(|| Option::<String>::None);
+    let fallback_reload = Callback::new(|()| {});
+    let ws_ctx = try_use_context::<TopologyWorkspaceCtx>().unwrap_or(TopologyWorkspaceCtx {
+        data: fallback_ws,
+        loaded: fallback_loaded,
+        error: fallback_err,
+        reload: fallback_reload,
+    });
     let on_refresh_snapshot = move || {
         if let Some(cb) = snapshot_refresh {
             cb.0.call(());
         }
     };
+
     #[allow(unused_mut)]
-    let mut peer_meta = use_signal(PeerMetaMap::new);
+    let mut action_err = use_signal(|| Option::<String>::None);
     #[allow(unused_mut)]
-    let mut saved_views = use_signal(Vec::<SavedViewDto>::new);
+    let mut save_apply_err = use_signal(|| Option::<String>::None);
     #[allow(unused_mut)]
-    let mut saved_layouts = use_signal(Vec::<SavedLayoutDto>::new);
-    #[cfg(feature = "web")]
-    let mut workspace_loaded = use_signal(|| false);
-    #[allow(unused_mut)]
-    let mut workspace_err = use_signal(|| Option::<String>::None);
+    let mut retry_apply_busy = use_signal(|| false);
 
     let mut filter = use_signal(TopologyFilter::default);
     let mut active_view_name = use_signal(|| Option::<String>::None);
     let mut active_layout_name = use_signal(|| Option::<String>::None);
-    let mut view_mode = use_signal(|| ViewMode::Artboard);
+    // Default phones (<768px) to touch-friendly Tree view and closed sheet;
+    // desktop starts in the interactive Artboard with the docked panel open.
+    let mut view_mode = use_signal(|| {
+        #[cfg(feature = "web")]
+        {
+            if crate::client::viewport_width().is_some_and(|w| w < 768) {
+                ViewMode::TreeByPeer
+            } else {
+                ViewMode::Artboard
+            }
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            ViewMode::Artboard
+        }
+    });
     let mut orientation = use_signal(|| Orientation::Horizontal);
     let mut node_overrides = use_signal(BTreeMap::<String, (f64, f64)>::new);
     let mut layout_dirty = use_signal(|| false);
@@ -113,16 +146,8 @@ pub fn TopologyPanel(
     let mut show_minimap = use_signal(|| true);
     let mut auto_fit_filter = use_signal(|| true);
 
-    let mut panel_open = use_signal(|| {
-        #[cfg(feature = "web")]
-        {
-            crate::client::viewport_width().is_none_or(|w| w >= 768)
-        }
-        #[cfg(not(feature = "web"))]
-        {
-            true
-        }
-    });
+    let mut desktop_panel_open = use_signal(|| true);
+    let mut mobile_panel_open = use_signal(|| false);
     let mut sidebar_tab = use_signal(|| SidebarTab::Filters);
     let mut selected = use_signal(|| {
         let mut s = HashSet::new();
@@ -143,17 +168,25 @@ pub fn TopologyPanel(
     let mut quick_host_ports = use_signal(String::new);
     let mut quick_host_err = use_signal(|| Option::<String>::None);
 
-    // Plan / Apply modal state
+    // Plan / Apply modal state + monotonic sequence guard
     let mut pending_plan = use_signal(|| Option::<PendingPlan>::None);
     #[allow(unused_mut)]
     let mut plan_busy = use_signal(|| false);
     let mut plan_err = use_signal(|| Option::<String>::None);
     let mut conflict_rev = use_signal(|| Option::<u64>::None);
+    #[cfg(feature = "web")]
+    let mut plan_req_seq = use_signal(|| 0u64);
+
+    // Live geometry snapshots for keyboard shortcuts (`0` Fit / `F` Focus)
+    let mut live_rects = use_signal(BTreeMap::<String, Rect>::new);
+    let mut live_edges = use_signal(Vec::<TopoEdge>::new);
 
     #[cfg(feature = "web")]
     let mut keydown_guard = use_signal(|| Option::<TopoWindowGuard>::None);
     #[cfg(feature = "web")]
     let mut keyup_guard = use_signal(|| Option::<TopoWindowGuard>::None);
+    #[cfg(feature = "web")]
+    let mut blur_guard = use_signal(|| Option::<TopoWindowGuard>::None);
 
     // Unique DOM id for canvas rect measurements (safe when multiple panes exist).
     let canvas_id = use_signal(|| {
@@ -168,28 +201,12 @@ pub fn TopologyPanel(
         }
     });
 
-    // Fetch workspace state once on mount in the browser.
-    #[cfg(feature = "web")]
-    use_effect(move || {
-        if *workspace_loaded.peek() {
-            return;
-        }
-        workspace_loaded.set(true);
-        spawn(async move {
-            match crate::client::get_json::<TopologyWorkspaceDto>("/api/workspace").await {
-                Ok(ws) => {
-                    peer_meta.set(ws.peer_meta);
-                    saved_views.set(ws.views);
-                    saved_layouts.set(ws.layouts);
-                }
-                Err(e) => workspace_err.set(Some(e.message)),
-            }
-        });
-    });
-
     // Compute filtered graph + resolved world rects for the current render.
+    let ws_snapshot = ws_ctx.data.read().clone();
+    let ws_loaded = *ws_ctx.loaded.read();
+    let ws_load_err = ws_ctx.error.read().clone();
     let current_filter = filter.read().clone();
-    let current_meta = peer_meta.read().clone();
+    let current_meta = ws_snapshot.peer_meta;
     let current_icons = peer_icons.read().clone();
     let current_orient = *orientation.read();
     let current_overrides = node_overrides.read().clone();
@@ -200,8 +217,45 @@ pub fn TopologyPanel(
         &current_filter,
     );
     let rects = resolve_rects(&filtered, current_orient, &current_overrides);
-
     let cid_now = canvas_id.read().clone();
+
+    // Sync live rects/edges for keyboard shortcuts and prune stale selection/focus/wiring
+    // whenever visible node IDs change.
+    {
+        let rects_sync = rects.clone();
+        let edges_sync = filtered.edges.clone();
+        let visible_ids: HashSet<String> = rects.keys().cloned().collect();
+        use_effect(move || {
+            if *live_rects.peek() != rects_sync {
+                live_rects.set(rects_sync.clone());
+            }
+            if *live_edges.peek() != edges_sync {
+                live_edges.set(edges_sync.clone());
+            }
+            let cur_sel = selected.peek().clone();
+            if cur_sel.iter().any(|id| !visible_ids.contains(id)) {
+                let pruned: HashSet<String> = cur_sel
+                    .into_iter()
+                    .filter(|id| visible_ids.contains(id))
+                    .collect();
+                let single = (pruned.len() == 1)
+                    .then(|| pruned.iter().next().cloned())
+                    .flatten();
+                selected.set(pruned);
+                on_select.call(single);
+            }
+            let cur_foc = focused_nodes.peek().clone();
+            if let Some(foc) = cur_foc {
+                if foc.iter().any(|id| !visible_ids.contains(id)) {
+                    let pruned: HashSet<String> = foc
+                        .into_iter()
+                        .filter(|id| visible_ids.contains(id))
+                        .collect();
+                    focused_nodes.set((!pruned.is_empty()).then_some(pruned));
+                }
+            }
+        });
+    }
 
     // Fit camera on initial mount once nodes exist.
     {
@@ -215,12 +269,19 @@ pub fn TopologyPanel(
         });
     }
 
+    // Focus management for the mobile bottom sheet.
+    #[cfg(feature = "web")]
+    use_effect(move || {
+        if *mobile_panel_open.read() {
+            crate::client::focus_element_by_id("px-topo-mobile-sheet");
+        }
+    });
+
     // Install keyboard shortcuts (`0` Fit, `F` Focus, `Esc` Clear, `+`/`-` Zoom, `Space` Pan)
-    // with RAII drop guards so listeners clean up cleanly on unmount.
+    // plus window `blur` reset for `space_pan`, all wrapped in RAII drop guards.
     #[cfg(feature = "web")]
     {
         let cid_key = cid_now.clone();
-        let all_rects_key: Vec<Rect> = rects.values().copied().collect();
         use_effect(move || {
             use wasm_bindgen::closure::Closure;
             use wasm_bindgen::JsCast;
@@ -231,21 +292,44 @@ pub fn TopologyPanel(
                 return;
             };
             let cid_cb = cid_key.clone();
-            let rects_fallback = all_rects_key.clone();
             let kd = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
                 let Ok(ke) = ev.dyn_into::<web_sys::KeyboardEvent>() else {
                     return;
                 };
-                if ke.ctrl_key() || ke.meta_key() || ke.alt_key() {
+                if ke.ctrl_key() || ke.meta_key() || ke.alt_key() || ke.default_prevented() {
                     return;
                 }
-                if crate::client::is_text_input_focused() {
+                // Close mobile sheet on Escape before checking modal suppression.
+                if ke.key() == "Escape" && *mobile_panel_open.peek() {
+                    ke.prevent_default();
+                    mobile_panel_open.set(false);
+                    crate::client::focus_element_by_id("px-topo-panel-btn");
                     return;
                 }
-                // Only the visible Topology instance handles canvas shortcuts
-                // (shell.rs mounts both desktop and mobile copies in the DOM).
+                // Suppress canvas shortcuts while any modal/sheet is open or focus is on
+                // an interactive control (inputs, selects, buttons, links, tabs).
+                if pending_plan.peek().is_some()
+                    || *quick_host_open.peek()
+                    || *mobile_panel_open.peek()
+                {
+                    return;
+                }
+                if crate::client::is_interactive_element_focused() {
+                    return;
+                }
+                // Only respond if this Topology canvas is actually visible and in the active pane.
                 if crate::client::measure_element_rect_by_id(&cid_cb).is_none() {
                     return;
+                }
+                if let Some(el) = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.get_element_by_id(&cid_cb))
+                {
+                    if let Ok(Some(pane)) = el.closest("[data-pane-active]") {
+                        if pane.get_attribute("data-pane-active").as_deref() != Some("1") {
+                            return;
+                        }
+                    }
                 }
                 match ke.key().as_str() {
                     " " => {
@@ -254,17 +338,22 @@ pub fn TopologyPanel(
                     }
                     "Escape" => {
                         if wiring_from.peek().is_some() {
+                            ke.prevent_default();
                             wiring_from.set(None);
                         } else if focused_nodes.peek().is_some() {
+                            ke.prevent_default();
                             focused_nodes.set(None);
                         } else if !selected.peek().is_empty() {
+                            ke.prevent_default();
                             selected.set(HashSet::new());
                             on_select.call(None);
                         }
                     }
                     "0" => {
                         ke.prevent_default();
-                        fit_camera_to_rects(camera, &cid_cb, &rects_fallback);
+                        focused_nodes.set(None);
+                        let cur: Vec<Rect> = live_rects.peek().values().copied().collect();
+                        fit_camera_to_rects(camera, &cid_cb, &cur);
                     }
                     "+" | "=" => {
                         ke.prevent_default();
@@ -283,7 +372,20 @@ pub fn TopologyPanel(
                             if focused_nodes.peek().is_some() {
                                 focused_nodes.set(None);
                             } else {
-                                focused_nodes.set(Some(cur_sel));
+                                focused_nodes.set(Some(cur_sel.clone()));
+                                let edges_now = live_edges.peek().clone();
+                                let rects_now = live_rects.peek().clone();
+                                if let Some((nodes, _)) =
+                                    compute_connected_multi(&edges_now, &cur_sel)
+                                {
+                                    let focus_rects: Vec<Rect> = nodes
+                                        .iter()
+                                        .filter_map(|id| rects_now.get(id).copied())
+                                        .collect();
+                                    if !focus_rects.is_empty() {
+                                        fit_camera_to_rects(camera, &cid_cb, &focus_rects);
+                                    }
+                                }
                             }
                         }
                     }
@@ -307,75 +409,97 @@ pub fn TopologyPanel(
             });
             let _ = window.add_event_listener_with_callback("keyup", ku.as_ref().unchecked_ref());
             keyup_guard.set(Some(TopoWindowGuard {
-                window,
+                window: window.clone(),
                 event: "keyup",
                 closure: ku,
+            }));
+
+            let bl = Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                if *space_pan.peek() {
+                    space_pan.set(false);
+                }
+            });
+            let _ = window.add_event_listener_with_callback("blur", bl.as_ref().unchecked_ref());
+            blur_guard.set(Some(TopoWindowGuard {
+                window,
+                event: "blur",
+                closure: bl,
             }));
         });
     }
 
-    // Helper: request a `/plan` preview for any policy mutation and open `PlanApplyModal`.
-    let request_plan = move |action: PendingAction| {
+    // Helper: request a `/plan` preview with monotonic sequence protection.
+    let request_plan = Callback::new(move |action: PendingAction| {
         #[cfg(feature = "web")]
-        spawn(async move {
-            workspace_err.set(None);
-            plan_err.set(None);
-            conflict_rev.set(None);
-            plan_busy.set(true);
-            let res = match &action {
-                PendingAction::Wire(req) => {
-                    crate::client::post_json::<_, TopologyPlanResponse>(
-                        "/api/topology/wire/plan",
-                        req,
-                    )
-                    .await
-                }
-                PendingAction::Unwire(req) => {
-                    crate::client::post_json::<_, TopologyPlanResponse>(
-                        "/api/topology/unwire/plan",
-                        req,
-                    )
-                    .await
-                }
-                PendingAction::CopyAccess(req) => {
-                    crate::client::post_json::<_, TopologyPlanResponse>(
-                        "/api/peers/access/copy/plan",
-                        req,
-                    )
-                    .await
-                }
-                PendingAction::PromoteRules(req) => {
-                    crate::client::post_json::<_, TopologyPlanResponse>(
-                        "/api/peers/rules/promote/plan",
-                        req,
-                    )
-                    .await
-                }
-                PendingAction::AttachGrantPeers(req) => {
-                    crate::client::post_json::<_, TopologyPlanResponse>(
-                        "/api/peers/grants/attach/plan",
-                        req,
-                    )
-                    .await
-                }
-            };
-            plan_busy.set(false);
-            match res {
-                Ok(resp) => {
-                    pending_plan.set(Some(PendingPlan {
-                        action,
-                        response: resp,
-                    }));
-                }
-                Err(e) => {
-                    if let Some(cur) = e.current_revision {
-                        conflict_rev.set(Some(cur));
-                        on_refresh_snapshot();
-                    }
-                    workspace_err.set(Some(e.message));
-                }
+        {
+            if *plan_busy.peek() || pending_plan.peek().is_some() {
+                return;
             }
-        });
+            let seq = plan_req_seq.peek().wrapping_add(1);
+            plan_req_seq.set(seq);
+            spawn(async move {
+                action_err.set(None);
+                plan_err.set(None);
+                conflict_rev.set(None);
+                plan_busy.set(true);
+                let res = match &action {
+                    PendingAction::Wire(req) => {
+                        crate::client::post_json::<_, TopologyPlanResponse>(
+                            "/api/topology/wire/plan",
+                            req,
+                        )
+                        .await
+                    }
+                    PendingAction::Unwire(req) => {
+                        crate::client::post_json::<_, TopologyPlanResponse>(
+                            "/api/topology/unwire/plan",
+                            req,
+                        )
+                        .await
+                    }
+                    PendingAction::CopyAccess(req) => {
+                        crate::client::post_json::<_, TopologyPlanResponse>(
+                            "/api/peers/access/copy/plan",
+                            req,
+                        )
+                        .await
+                    }
+                    PendingAction::PromoteRules(req) => {
+                        crate::client::post_json::<_, TopologyPlanResponse>(
+                            "/api/peers/rules/promote/plan",
+                            req,
+                        )
+                        .await
+                    }
+                    PendingAction::AttachGrantPeers(req) => {
+                        crate::client::post_json::<_, TopologyPlanResponse>(
+                            "/api/peers/grants/attach/plan",
+                            req,
+                        )
+                        .await
+                    }
+                };
+                if *plan_req_seq.peek() != seq {
+                    return;
+                }
+                plan_busy.set(false);
+                match res {
+                    Ok(resp) => {
+                        pending_plan.set(Some(PendingPlan {
+                            action,
+                            response: resp,
+                        }));
+                    }
+                    Err(e) => {
+                        if let Some(cur) = e.current_revision {
+                            conflict_rev.set(Some(cur));
+                            on_refresh_snapshot();
+                        }
+                        action_err.set(Some(e.message));
+                    }
+                }
+            });
+        }
         #[cfg(not(feature = "web"))]
         {
             let _ = (
@@ -384,12 +508,13 @@ pub fn TopologyPanel(
                 &pending_plan,
                 &plan_err,
                 &conflict_rev,
-                &workspace_err,
+                &action_err,
             );
         }
-    };
+    });
 
-    // Helper: execute the confirmed action in `PlanApplyModal`.
+    // Helper: execute the confirmed action in `PlanApplyModal`, surfacing
+    // `apply_error` explicitly instead of silently dismissing it.
     let confirm_plan = move |()| {
         let Some(pending) = pending_plan.peek().clone() else {
             return;
@@ -401,35 +526,26 @@ pub fn TopologyPanel(
             conflict_rev.set(None);
             let res = match &pending.action {
                 PendingAction::Wire(req) => {
-                    crate::client::post_json::<_, crate::types::SaveApplyResponse>(
-                        "/api/topology/wire",
-                        req,
-                    )
-                    .await
+                    crate::client::post_json::<_, SaveApplyResponse>("/api/topology/wire", req)
+                        .await
                 }
                 PendingAction::Unwire(req) => {
-                    crate::client::post_json::<_, crate::types::SaveApplyResponse>(
-                        "/api/topology/unwire",
-                        req,
-                    )
-                    .await
+                    crate::client::post_json::<_, SaveApplyResponse>("/api/topology/unwire", req)
+                        .await
                 }
                 PendingAction::CopyAccess(req) => {
-                    crate::client::post_json::<_, crate::types::SaveApplyResponse>(
-                        "/api/peers/access/copy",
-                        req,
-                    )
-                    .await
+                    crate::client::post_json::<_, SaveApplyResponse>("/api/peers/access/copy", req)
+                        .await
                 }
                 PendingAction::PromoteRules(req) => {
-                    crate::client::post_json::<_, crate::types::SaveApplyResponse>(
+                    crate::client::post_json::<_, SaveApplyResponse>(
                         "/api/peers/rules/promote",
                         req,
                     )
                     .await
                 }
                 PendingAction::AttachGrantPeers(req) => {
-                    crate::client::post_json::<_, crate::types::SaveApplyResponse>(
+                    crate::client::post_json::<_, SaveApplyResponse>(
                         "/api/peers/grants/attach",
                         req,
                     )
@@ -438,9 +554,10 @@ pub fn TopologyPanel(
             };
             plan_busy.set(false);
             match res {
-                Ok(_) => {
+                Ok(outcome) => {
                     pending_plan.set(None);
                     wiring_from.set(None);
+                    save_apply_err.set(outcome.apply_error);
                     on_refresh_snapshot();
                 }
                 Err(e) => {
@@ -456,6 +573,23 @@ pub fn TopologyPanel(
         {
             let _ = pending;
         }
+    };
+
+    let retry_apply = move |_| {
+        #[cfg(feature = "web")]
+        spawn(async move {
+            retry_apply_busy.set(true);
+            match crate::client::post_no_body_json::<SaveApplyResponse>("/api/apply").await {
+                Ok(outcome) => {
+                    save_apply_err.set(outcome.apply_error);
+                    on_refresh_snapshot();
+                }
+                Err(e) => {
+                    save_apply_err.set(Some(e.message));
+                }
+            }
+            retry_apply_busy.set(false);
+        });
     };
 
     let revision = snap.overview.revision;
@@ -475,6 +609,7 @@ pub fn TopologyPanel(
                         .unwrap_or_default()
                 }
             };
+            mobile_panel_open.set(false);
             quick_host_source.set(initial);
             quick_host_addr.set(String::new());
             quick_host_ports.set(String::new());
@@ -483,24 +618,21 @@ pub fn TopologyPanel(
         }
     };
 
-    let handle_complete_wire = {
-        let req_plan = request_plan;
-        move |target_id: String| {
-            let Some(from) = wiring_from.peek().clone() else {
-                return;
-            };
-            let Some(to) = node_id_to_wire_target(&target_id) else {
-                workspace_err.set(Some(format!("Cannot wire to '{target_id}'.")));
-                wiring_from.set(None);
-                return;
-            };
+    let handle_complete_wire = move |target_id: String| {
+        let Some(from) = wiring_from.peek().clone() else {
+            return;
+        };
+        let Some(to) = node_id_to_wire_target(&target_id) else {
+            action_err.set(Some(format!("Cannot wire to '{target_id}'.")));
             wiring_from.set(None);
-            req_plan(PendingAction::Wire(TopologyWireRequest {
-                revision,
-                from,
-                to,
-            }));
-        }
+            return;
+        };
+        wiring_from.set(None);
+        request_plan.call(PendingAction::Wire(TopologyWireRequest {
+            revision,
+            from,
+            to,
+        }));
     };
 
     let handle_focus = {
@@ -540,18 +672,87 @@ pub fn TopologyPanel(
         }
     };
 
+    let toggle_panel_cb = Callback::new(move |()| {
+        #[cfg(feature = "web")]
+        let is_mobile = crate::client::viewport_width().is_some_and(|w| w < 768);
+        #[cfg(not(feature = "web"))]
+        let is_mobile = false;
+
+        if is_mobile {
+            let next = !*mobile_panel_open.peek();
+            mobile_panel_open.set(next);
+        } else {
+            let next = !*desktop_panel_open.peek();
+            desktop_panel_open.set(next);
+        }
+    });
+
     let active_mode = *view_mode.read();
-    let is_panel_open = *panel_open.read();
+    let is_desktop_open = *desktop_panel_open.read();
+    let is_mobile_open = *mobile_panel_open.read();
     let active_tab = *sidebar_tab.read();
     let cur_selected = selected.read().clone();
     let cur_focused = focused_nodes.read().clone();
     let cur_wiring = wiring_from.read().clone();
     let all_rects_now: Vec<Rect> = rects.values().copied().collect();
+    let combined_err = action_err.read().clone().or(ws_load_err.clone());
+    let apply_err_now = save_apply_err.read().clone();
 
     rsx! {
         div { class: "px-topo-root relative flex flex-1 h-full w-full min-h-0 overflow-hidden bg-px-canvas",
-            // Main workspace area: Artboard or Tree view
-            div { class: "flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden",
+            // Main workspace area (marked `inert` while mobile modal sheet is open)
+            div {
+                class: "relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden",
+                inert: is_mobile_open.then_some(""),
+
+                // Prominent banners visible regardless of whether the side panel is open
+                if let Some(err) = apply_err_now {
+                    div { class: "px-3 py-2 bg-px-crimson-soft border-b border-px-crimson-ring flex items-center justify-between gap-2 text-xs shrink-0",
+                        div { class: "min-w-0 text-px-ink",
+                            strong { class: "text-px-crimson", "Saved, but gateway apply failed: " }
+                            span { class: "break-words", "{err}" }
+                        }
+                        div { class: "flex items-center gap-1.5 shrink-0",
+                            button {
+                                r#type: "button",
+                                class: "px-settings-btn h-7 px-2.5 text-xs",
+                                disabled: *retry_apply_busy.read(),
+                                onclick: retry_apply,
+                                if *retry_apply_busy.read() { "Applying…" } else { "Retry Apply" }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-icon-btn",
+                                "aria-label": "Dismiss apply error",
+                                onclick: move |_| save_apply_err.set(None),
+                                "×"
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = combined_err {
+                    div { class: "px-3 py-2 bg-px-elevated border-b border-px-border flex items-center justify-between gap-2 text-xs shrink-0",
+                        span { class: "text-px-crimson break-words min-w-0", "{err}" }
+                        div { class: "flex items-center gap-2 shrink-0",
+                            if ws_load_err.is_some() {
+                                button {
+                                    r#type: "button",
+                                    class: "px-settings-btn h-7 px-2 text-xs",
+                                    onclick: move |_| ws_ctx.reload.call(()),
+                                    "Retry"
+                                }
+                            }
+                            button {
+                                r#type: "button",
+                                class: "px-icon-btn",
+                                "aria-label": "Dismiss error",
+                                onclick: move |_| action_err.set(None),
+                                "×"
+                            }
+                        }
+                    }
+                }
+
                 if active_mode == ViewMode::Artboard {
                     TopologyArtboard {
                         canvas_id: canvas_id.read().clone(),
@@ -567,7 +768,7 @@ pub fn TopologyPanel(
                         space_pan: *space_pan.read(),
                         show_tags: *show_tags.read(),
                         show_minimap: *show_minimap.read(),
-                        panel_open: is_panel_open,
+                        panel_open: is_desktop_open || is_mobile_open,
                         active_view_name: active_view_name.read().clone(),
                         active_filter_count: current_filter.active_count(),
                         layout_dirty: *layout_dirty.read(),
@@ -576,8 +777,14 @@ pub fn TopologyPanel(
                             let single = (set.len() == 1).then(|| set.iter().next().cloned()).flatten();
                             if !set.is_empty() {
                                 sidebar_tab.set(SidebarTab::Inspect);
-                                if !*panel_open.peek() {
-                                    panel_open.set(true);
+                                #[cfg(feature = "web")]
+                                let is_mobile = crate::client::viewport_width().is_some_and(|w| w < 768);
+                                #[cfg(not(feature = "web"))]
+                                let is_mobile = false;
+                                if is_mobile {
+                                    mobile_panel_open.set(true);
+                                } else if !*desktop_panel_open.peek() {
+                                    desktop_panel_open.set(true);
                                 }
                             } else {
                                 focused_nodes.set(None);
@@ -616,6 +823,7 @@ pub fn TopologyPanel(
                             let f_graph = filtered.clone();
                             move |_| {
                                 node_overrides.write().clear();
+                                active_layout_name.set(None);
                                 layout_dirty.set(false);
                                 let next_rects: Vec<Rect> =
                                     resolve_rects(&f_graph, *orientation.peek(), &BTreeMap::new())
@@ -637,19 +845,21 @@ pub fn TopologyPanel(
                             let rects_align = rects.clone();
                             move |axis: AlignAxis| {
                                 let sel_now = selected.peek().clone();
-                                let aligned = align_selection(&rects_align, &sel_now, axis);
-                                node_overrides.set(aligned);
-                                layout_dirty.set(true);
+                                let moved = align_selection(&rects_align, &sel_now, axis);
+                                if !moved.is_empty() {
+                                    let mut ov = node_overrides.write();
+                                    for (k, v) in moved {
+                                        ov.insert(k, v);
+                                    }
+                                    layout_dirty.set(true);
+                                }
                             }
                         },
-                        on_toggle_panel: move |_| {
-                            let cur = *panel_open.peek();
-                            panel_open.set(!cur);
-                        },
+                        on_toggle_panel: move |_| toggle_panel_cb.call(()),
                         on_start_wire: move |src| wiring_from.set(src),
                         on_complete_wire: handle_complete_wire,
                         on_click_wire: move |(from, to): (String, String)| {
-                            request_plan(PendingAction::Unwire(TopologyUnwireRequest {
+                            request_plan.call(PendingAction::Unwire(TopologyUnwireRequest {
                                 revision,
                                 from,
                                 to,
@@ -662,7 +872,6 @@ pub fn TopologyPanel(
                         },
                     }
                 } else {
-                    // Tree mode top toolbar + TreeView
                     div { class: "flex items-center justify-between gap-2 px-4 py-2.5 border-b border-px-border bg-px-surface shrink-0",
                         div { class: "px-seg",
                             button {
@@ -685,13 +894,11 @@ pub fn TopologyPanel(
                             }
                         }
                         button {
+                            id: "px-topo-panel-btn",
                             r#type: "button",
                             class: "px-settings-btn h-8 px-2.5 text-xs",
-                            onclick: move |_| {
-                                let cur = *panel_open.peek();
-                                panel_open.set(!cur);
-                            },
-                            if is_panel_open { "Hide panel" } else { "Panel" }
+                            onclick: move |_| toggle_panel_cb.call(()),
+                            if is_desktop_open || is_mobile_open { "Hide panel" } else { "Panel" }
                         }
                     }
                     TopologyTreeView {
@@ -706,11 +913,19 @@ pub fn TopologyPanel(
                             s.insert(id.clone());
                             selected.set(s);
                             sidebar_tab.set(SidebarTab::Inspect);
-                            panel_open.set(true);
+                            #[cfg(feature = "web")]
+                            let is_mobile = crate::client::viewport_width().is_some_and(|w| w < 768);
+                            #[cfg(not(feature = "web"))]
+                            let is_mobile = false;
+                            if is_mobile {
+                                mobile_panel_open.set(true);
+                            } else {
+                                desktop_panel_open.set(true);
+                            }
                             on_select.call(Some(id));
                         },
                         on_unwire: move |(from, to): (String, String)| {
-                            request_plan(PendingAction::Unwire(TopologyUnwireRequest {
+                            request_plan.call(PendingAction::Unwire(TopologyUnwireRequest {
                                 revision,
                                 from,
                                 to,
@@ -723,14 +938,16 @@ pub fn TopologyPanel(
 
             // Collapsible right-hand panel (Filters / Layout / Inspect)
             TopologySidebar {
-                open: is_panel_open,
+                desktop_open: is_desktop_open,
+                mobile_open: is_mobile_open,
                 active_tab,
+                workspace_loaded: ws_loaded,
                 snap: snap.clone(),
                 graph: filtered.clone(),
                 peer_meta: current_meta,
                 peer_icons: current_icons,
-                views: saved_views.read().clone(),
-                layouts: saved_layouts.read().clone(),
+                views: ws_snapshot.views,
+                layouts: ws_snapshot.layouts,
                 active_view_name: active_view_name.read().clone(),
                 active_layout_name: active_layout_name.read().clone(),
                 layout_dirty: *layout_dirty.read(),
@@ -741,8 +958,12 @@ pub fn TopologyPanel(
                 show_minimap: *show_minimap.read(),
                 auto_fit_filter: *auto_fit_filter.read(),
                 selected: cur_selected,
-                workspace_err: workspace_err.read().clone(),
-                on_close: move |_| panel_open.set(false),
+                on_close_desktop: move |_| desktop_panel_open.set(false),
+                on_close_mobile: move |_| {
+                    mobile_panel_open.set(false);
+                    #[cfg(feature = "web")]
+                    crate::client::focus_element_by_id("px-topo-panel-btn");
+                },
                 on_tab: move |t| sidebar_tab.set(t),
                 on_filter: {
                     let snap_topo = snap.topology.clone();
@@ -753,7 +974,7 @@ pub fn TopologyPanel(
                         if *auto_fit_filter.peek() {
                             let fg = filter_topology(
                                 &snap_topo,
-                                &peer_meta.peek(),
+                                &ws_ctx.data.peek().peer_meta,
                                 &peer_icons.peek(),
                                 &next,
                             );
@@ -771,22 +992,29 @@ pub fn TopologyPanel(
                     let snap_topo = snap.topology.clone();
                     let cid_cb = cid_now.clone();
                     move |v: SavedViewDto| {
-                        let parsed = TopologyFilter::from_json(&v.filter);
-                        filter.set(parsed.clone());
-                        active_view_name.set(Some(v.name));
-                        if *auto_fit_filter.peek() {
-                            let fg = filter_topology(
-                                &snap_topo,
-                                &peer_meta.peek(),
-                                &peer_icons.peek(),
-                                &parsed,
-                            );
-                            let next_rects: Vec<Rect> =
-                                resolve_rects(&fg, *orientation.peek(), &node_overrides.peek())
-                                    .into_values()
-                                    .collect();
-                            if !next_rects.is_empty() {
-                                fit_camera_to_rects(camera, &cid_cb, &next_rects);
+                        match TopologyFilter::try_from_json(&v.filter) {
+                            Ok(parsed) => {
+                                action_err.set(None);
+                                filter.set(parsed.clone());
+                                active_view_name.set(Some(v.name));
+                                if *auto_fit_filter.peek() {
+                                    let fg = filter_topology(
+                                        &snap_topo,
+                                        &ws_ctx.data.peek().peer_meta,
+                                        &peer_icons.peek(),
+                                        &parsed,
+                                    );
+                                    let next_rects: Vec<Rect> =
+                                        resolve_rects(&fg, *orientation.peek(), &node_overrides.peek())
+                                            .into_values()
+                                            .collect();
+                                    if !next_rects.is_empty() {
+                                        fit_camera_to_rects(camera, &cid_cb, &next_rects);
+                                    }
+                                }
+                            }
+                            Err(msg) => {
+                                action_err.set(Some(msg));
                             }
                         }
                     }
@@ -795,26 +1023,34 @@ pub fn TopologyPanel(
                     let f_val = serde_json::to_value(filter.peek().clone())
                         .unwrap_or_else(|_| serde_json::json!({}));
                     #[cfg(feature = "web")]
-                    spawn(async move {
-                        workspace_err.set(None);
-                        let req = SaveViewRequest {
-                            name: name.clone(),
-                            filter: f_val,
-                        };
-                        match crate::client::post_json::<_, SavedViewDto>("/api/workspace/views", &req).await {
-                            Ok(saved) => {
-                                active_view_name.set(Some(saved.name.clone()));
-                                let mut list = saved_views.write();
-                                if let Some(slot) = list.iter_mut().find(|v| v.id == saved.id) {
-                                    *slot = saved;
-                                } else {
-                                    list.push(saved);
-                                    list.sort_by(|a, b| a.name.cmp(&b.name));
+                    {
+                        let mut ws_data = ws_ctx.data;
+                        spawn(async move {
+                            action_err.set(None);
+                            let req = SaveViewRequest {
+                                name: name.clone(),
+                                filter: f_val,
+                            };
+                            match crate::client::post_json::<_, SavedViewDto>(
+                                "/api/workspace/views",
+                                &req,
+                            )
+                            .await
+                            {
+                                Ok(saved) => {
+                                    active_view_name.set(Some(saved.name.clone()));
+                                    let mut ws = ws_data.write();
+                                    if let Some(slot) = ws.views.iter_mut().find(|v| v.id == saved.id) {
+                                        *slot = saved;
+                                    } else {
+                                        ws.views.push(saved);
+                                        ws.views.sort_by(|a, b| a.name.cmp(&b.name));
+                                    }
                                 }
+                                Err(e) => action_err.set(Some(e.message)),
                             }
-                            Err(e) => workspace_err.set(Some(e.message)),
-                        }
-                    });
+                        });
+                    }
                     #[cfg(not(feature = "web"))]
                     {
                         let _ = (name, f_val);
@@ -822,26 +1058,30 @@ pub fn TopologyPanel(
                 },
                 on_delete_view: move |id: i64| {
                     #[cfg(feature = "web")]
-                    spawn(async move {
-                        workspace_err.set(None);
-                        let url = format!("/api/workspace/views/{id}");
-                        match crate::client::delete_empty(&url).await {
-                            Ok(()) => {
-                                let removed_name = saved_views
-                                    .peek()
-                                    .iter()
-                                    .find(|v| v.id == id)
-                                    .map(|v| v.name.clone());
-                                saved_views.write().retain(|v| v.id != id);
-                                if removed_name.is_some()
-                                    && *active_view_name.peek() == removed_name
-                                {
-                                    active_view_name.set(None);
+                    {
+                        let mut ws_data = ws_ctx.data;
+                        spawn(async move {
+                            action_err.set(None);
+                            let url = format!("/api/workspace/views/{id}");
+                            match crate::client::delete_empty(&url).await {
+                                Ok(()) => {
+                                    let removed_name = ws_data
+                                        .peek()
+                                        .views
+                                        .iter()
+                                        .find(|v| v.id == id)
+                                        .map(|v| v.name.clone());
+                                    ws_data.write().views.retain(|v| v.id != id);
+                                    if removed_name.is_some()
+                                        && *active_view_name.peek() == removed_name
+                                    {
+                                        active_view_name.set(None);
+                                    }
                                 }
+                                Err(e) => action_err.set(Some(e.message)),
                             }
-                            Err(e) => workspace_err.set(Some(e.message)),
-                        }
-                    });
+                        });
+                    }
                     #[cfg(not(feature = "web"))]
                     {
                         let _ = id;
@@ -868,11 +1108,28 @@ pub fn TopologyPanel(
                         }
                     }
                 },
+                on_apply_tidy: {
+                    let cid_cb = cid_now.clone();
+                    let f_graph = filtered.clone();
+                    move |o: Orientation| {
+                        view_mode.set(ViewMode::Artboard);
+                        orientation.set(o);
+                        node_overrides.write().clear();
+                        active_layout_name.set(None);
+                        layout_dirty.set(false);
+                        let next_rects: Vec<Rect> =
+                            resolve_rects(&f_graph, o, &BTreeMap::new())
+                                .into_values()
+                                .collect();
+                        fit_camera_to_rects(camera, &cid_cb, &next_rects);
+                    }
+                },
                 on_cleanup: {
                     let cid_cb = cid_now.clone();
                     let f_graph = filtered.clone();
                     move |_| {
                         node_overrides.write().clear();
+                        active_layout_name.set(None);
                         layout_dirty.set(false);
                         let next_rects: Vec<Rect> =
                             resolve_rects(&f_graph, *orientation.peek(), &BTreeMap::new())
@@ -898,37 +1155,57 @@ pub fn TopologyPanel(
                     }
                 },
                 on_save_layout: {
-                    let current_rects = rects.clone();
+                    // Always serialize from the UNFILTERED full graph + overrides so
+                    // saving a layout while a filter is active never drops hidden nodes.
+                    let full_topo = snap.topology.clone();
                     move |name: String| {
-                        let coords: BTreeMap<String, (f64, f64)> = current_rects
+                        let full_graph = filter_topology(
+                            &full_topo,
+                            &ws_ctx.data.peek().peer_meta,
+                            &peer_icons.peek(),
+                            &TopologyFilter::default(),
+                        );
+                        let full_rects =
+                            resolve_rects(&full_graph, *orientation.peek(), &node_overrides.peek());
+                        let coords: BTreeMap<String, (f64, f64)> = full_rects
                             .iter()
                             .map(|(k, r)| (k.clone(), (r.x, r.y)))
                             .collect();
                         let orient_str = orientation.peek().as_str().to_string();
                         let positions = positions_to_json(&coords);
                         #[cfg(feature = "web")]
-                        spawn(async move {
-                            workspace_err.set(None);
-                            let req = SaveLayoutRequest {
-                                name,
-                                orientation: orient_str,
-                                positions,
-                            };
-                            match crate::client::post_json::<_, SavedLayoutDto>("/api/workspace/layouts", &req).await {
-                                Ok(saved) => {
-                                    active_layout_name.set(Some(saved.name.clone()));
-                                    layout_dirty.set(false);
-                                    let mut list = saved_layouts.write();
-                                    if let Some(slot) = list.iter_mut().find(|l| l.id == saved.id) {
-                                        *slot = saved;
-                                    } else {
-                                        list.push(saved);
-                                        list.sort_by(|a, b| a.name.cmp(&b.name));
+                        {
+                            let mut ws_data = ws_ctx.data;
+                            spawn(async move {
+                                action_err.set(None);
+                                let req = SaveLayoutRequest {
+                                    name,
+                                    orientation: orient_str,
+                                    positions,
+                                };
+                                match crate::client::post_json::<_, SavedLayoutDto>(
+                                    "/api/workspace/layouts",
+                                    &req,
+                                )
+                                .await
+                                {
+                                    Ok(saved) => {
+                                        active_layout_name.set(Some(saved.name.clone()));
+                                        layout_dirty.set(false);
+                                        let mut ws = ws_data.write();
+                                        if let Some(slot) =
+                                            ws.layouts.iter_mut().find(|l| l.id == saved.id)
+                                        {
+                                            *slot = saved;
+                                        } else {
+                                            ws.layouts.push(saved);
+                                            ws.layouts.sort_by(|a, b| a.name.cmp(&b.name));
+                                        }
                                     }
+                                    Err(e) => action_err.set(Some(e.message)),
                                 }
-                                Err(e) => workspace_err.set(Some(e.message)),
-                            }
-                        });
+                            });
+                        }
                         #[cfg(not(feature = "web"))]
                         {
                             let _ = (name, orient_str, positions);
@@ -937,24 +1214,30 @@ pub fn TopologyPanel(
                 },
                 on_delete_layout: move |id: i64| {
                     #[cfg(feature = "web")]
-                    spawn(async move {
-                        workspace_err.set(None);
-                        let url = format!("/api/workspace/layouts/{id}");
-                        match crate::client::delete_empty(&url).await {
-                            Ok(()) => {
-                                let removed = saved_layouts
-                                    .peek()
-                                    .iter()
-                                    .find(|l| l.id == id)
-                                    .map(|l| l.name.clone());
-                                saved_layouts.write().retain(|l| l.id != id);
-                                if removed.is_some() && *active_layout_name.peek() == removed {
-                                    active_layout_name.set(None);
+                    {
+                        let mut ws_data = ws_ctx.data;
+                        spawn(async move {
+                            action_err.set(None);
+                            let url = format!("/api/workspace/layouts/{id}");
+                            match crate::client::delete_empty(&url).await {
+                                Ok(()) => {
+                                    let removed = ws_data
+                                        .peek()
+                                        .layouts
+                                        .iter()
+                                        .find(|l| l.id == id)
+                                        .map(|l| l.name.clone());
+                                    ws_data.write().layouts.retain(|l| l.id != id);
+                                    if removed.is_some()
+                                        && *active_layout_name.peek() == removed
+                                    {
+                                        active_layout_name.set(None);
+                                    }
                                 }
+                                Err(e) => action_err.set(Some(e.message)),
                             }
-                            Err(e) => workspace_err.set(Some(e.message)),
-                        }
-                    });
+                        });
+                    }
                     #[cfg(not(feature = "web"))]
                     {
                         let _ = id;
@@ -966,11 +1249,13 @@ pub fn TopologyPanel(
                 on_set_peer_icon: move |(peer, icon): (String, Option<String>)| {
                     #[cfg(feature = "web")]
                     spawn(async move {
-                        workspace_err.set(None);
+                        action_err.set(None);
                         let req = crate::types::PeerIconRequest { peer, icon };
-                        match crate::client::post_json::<_, PeerIcons>("/api/peer-icons", &req).await {
+                        match crate::client::post_json::<_, PeerIcons>("/api/peer-icons", &req)
+                            .await
+                        {
                             Ok(all) => peer_icons.set(all),
-                            Err(e) => workspace_err.set(Some(e.message)),
+                            Err(e) => action_err.set(Some(e.message)),
                         }
                     });
                     #[cfg(not(feature = "web"))]
@@ -978,51 +1263,47 @@ pub fn TopologyPanel(
                         let _ = (peer, icon);
                     }
                 },
-                on_set_peer_meta: move |(peer, color, tags): (String, Option<String>, Vec<String>)| {
+                on_patch_peer_meta: move |req: BulkPeerMetaRequest| {
                     #[cfg(feature = "web")]
-                    spawn(async move {
-                        workspace_err.set(None);
-                        let req = SetPeerMetaRequest { peer, color, tags };
-                        match crate::client::post_json::<_, PeerMetaMap>("/api/peers/meta", &req).await {
-                            Ok(all) => peer_meta.set(all),
-                            Err(e) => workspace_err.set(Some(e.message)),
-                        }
-                    });
-                    #[cfg(not(feature = "web"))]
                     {
-                        let _ = (peer, color, tags);
+                        let mut ws_data = ws_ctx.data;
+                        spawn(async move {
+                            action_err.set(None);
+                            match crate::client::post_json::<_, PeerMetaMap>(
+                                "/api/peers/meta/bulk",
+                                &req,
+                            )
+                            .await
+                            {
+                                Ok(all) => ws_data.write().peer_meta = all,
+                                Err(e) => {
+                                    action_err.set(Some(e.message));
+                                    ws_ctx.reload.call(());
+                                }
+                            }
+                        });
                     }
-                },
-                on_bulk_peer_meta: move |req: BulkPeerMetaRequest| {
-                    #[cfg(feature = "web")]
-                    spawn(async move {
-                        workspace_err.set(None);
-                        match crate::client::post_json::<_, PeerMetaMap>("/api/peers/meta/bulk", &req).await {
-                            Ok(all) => peer_meta.set(all),
-                            Err(e) => workspace_err.set(Some(e.message)),
-                        }
-                    });
                     #[cfg(not(feature = "web"))]
                     {
                         let _ = req;
                     }
                 },
                 on_wire: move |(from, to): (WireEndpoint, WireTarget)| {
-                    request_plan(PendingAction::Wire(TopologyWireRequest {
+                    request_plan.call(PendingAction::Wire(TopologyWireRequest {
                         revision,
                         from,
                         to,
                     }));
                 },
                 on_unwire: move |(from, to): (String, String)| {
-                    request_plan(PendingAction::Unwire(TopologyUnwireRequest {
+                    request_plan.call(PendingAction::Unwire(TopologyUnwireRequest {
                         revision,
                         from,
                         to,
                     }));
                 },
                 on_copy_access: move |(from_peer, to_peer, copy_grants, copy_rules)| {
-                    request_plan(PendingAction::CopyAccess(CopyPeerAccessRequest {
+                    request_plan.call(PendingAction::CopyAccess(CopyPeerAccessRequest {
                         revision,
                         from_peer,
                         to_peer,
@@ -1031,7 +1312,7 @@ pub fn TopologyPanel(
                     }));
                 },
                 on_promote_rules: move |(peer, grant_name, also_attach)| {
-                    request_plan(PendingAction::PromoteRules(PromotePeerRulesRequest {
+                    request_plan.call(PendingAction::PromoteRules(PromotePeerRulesRequest {
                         revision,
                         peer,
                         grant_name,
@@ -1039,13 +1320,14 @@ pub fn TopologyPanel(
                     }));
                 },
                 on_bulk_attach_grant: move |(grant, peers)| {
-                    request_plan(PendingAction::AttachGrantPeers(AttachGrantPeersRequest {
+                    request_plan.call(PendingAction::AttachGrantPeers(AttachGrantPeersRequest {
                         revision,
                         grant,
                         peers,
                     }));
                 },
                 on_start_canvas_wire: move |src| {
+                    mobile_panel_open.set(false);
                     view_mode.set(ViewMode::Artboard);
                     wiring_from.set(Some(src));
                 },
@@ -1055,9 +1337,14 @@ pub fn TopologyPanel(
                     let rects_align = rects.clone();
                     move |axis: AlignAxis| {
                         let sel_now = selected.peek().clone();
-                        let aligned = align_selection(&rects_align, &sel_now, axis);
-                        node_overrides.set(aligned);
-                        layout_dirty.set(true);
+                        let moved = align_selection(&rects_align, &sel_now, axis);
+                        if !moved.is_empty() {
+                            let mut ov = node_overrides.write();
+                            for (k, v) in moved {
+                                ov.insert(k, v);
+                            }
+                            layout_dirty.set(true);
+                        }
                     }
                 },
                 on_clear_selection: move |_| {
@@ -1103,7 +1390,7 @@ pub fn TopologyPanel(
                                     .map(str::to_string)
                                     .collect();
                                 quick_host_open.set(false);
-                                request_plan(PendingAction::Wire(TopologyWireRequest {
+                                request_plan.call(PendingAction::Wire(TopologyWireRequest {
                                     revision,
                                     from,
                                     to: WireTarget::Host { host, ports },

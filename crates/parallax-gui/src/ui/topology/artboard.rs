@@ -18,7 +18,7 @@ use super::layout::{
 };
 
 struct WireRender<'a> {
-    idx: usize,
+    key: String,
     from: String,
     to: String,
     path: String,
@@ -89,7 +89,7 @@ pub fn TopologyArtboard(
 ) -> Element {
     let mut drag = use_signal(|| Option::<DragMode>::None);
     let mut pointer_world = use_signal(|| Option::<(f64, f64)>::None);
-    let mut hovered_wire = use_signal(|| Option::<usize>::None);
+    let mut hovered_wire = use_signal(|| Option::<String>::None);
 
     let canvas_id_move = canvas_id.clone();
     let canvas_id_down = canvas_id.clone();
@@ -123,7 +123,7 @@ pub fn TopologyArtboard(
         let lit = traced_edges.is_some_and(|s| s.contains(&idx));
         let dim = traced_edges.is_some() && !lit;
         wires.push(WireRender {
-            idx,
+            key: format!("{}->{}", edge.from, edge.to),
             from: edge.from.clone(),
             to: edge.to.clone(),
             path,
@@ -285,6 +285,7 @@ pub fn TopologyArtboard(
             onmousemove: {
                 let dom_id = canvas_id_move.clone();
                 let rects_move = rects.clone();
+                let cur_selected_move = selected.clone();
                 move |ev: MouseEvent| {
                     let coords = ev.client_coordinates();
                     if is_wiring {
@@ -358,7 +359,9 @@ pub fn TopologyArtboard(
                                     next_sel.insert(id.clone());
                                 }
                             }
-                            on_select.call(next_sel);
+                            if next_sel != cur_selected_move {
+                                on_select.call(next_sel);
+                            }
                             drag.set(Some(DragMode::Marquee {
                                 start_wx,
                                 start_wy,
@@ -393,13 +396,16 @@ pub fn TopologyArtboard(
                     view_box: "{min_x:.1} {min_y:.1} {world_w:.1} {world_h:.1}",
                     for w in wires.iter().filter(|w| !w.lit).chain(wires.iter().filter(|w| w.lit)) {
                         {
-                            let idx = w.idx;
+                            let wkey = w.key.clone();
+                            let wkey_enter = wkey.clone();
+                            let wkey_leave = wkey.clone();
                             let from_id = w.from.clone();
                             let to_id = w.to.clone();
                             let d = w.path.as_str();
-                            let is_hov = *hovered_wire.read() == Some(idx);
                             let is_direct = w.kind == "direct";
                             let is_everyone = w.kind == "everyone";
+                            let cuttable = !is_everyone && !is_wiring;
+                            let is_hov = cuttable && hovered_wire.read().as_deref() == Some(wkey.as_str());
                             let stroke = if is_hov || w.lit {
                                 "var(--px-crimson)"
                             } else if is_direct {
@@ -423,7 +429,7 @@ pub fn TopologyArtboard(
                             };
                             let opacity = if w.dim && !is_hov { "0.14" } else { "1" };
                             rsx! {
-                                g { key: "wire-{idx}",
+                                g { key: "wire-{wkey}",
                                     path {
                                         d: "{d}",
                                         fill: "none",
@@ -433,26 +439,30 @@ pub fn TopologyArtboard(
                                         stroke_linecap: "round",
                                         opacity: "{opacity}",
                                     }
-                                    // Wide hit area for click-to-unwire
-                                    path {
-                                        d: "{d}",
-                                        fill: "none",
-                                        stroke: "transparent",
-                                        stroke_width: "14",
-                                        class: "pointer-events-auto cursor-pointer",
-                                        onmouseenter: move |_| hovered_wire.set(Some(idx)),
-                                        onmouseleave: move |_| {
-                                            if *hovered_wire.peek() == Some(idx) {
-                                                hovered_wire.set(None);
-                                            }
-                                        },
-                                        onmousedown: move |ev: MouseEvent| {
-                                            ev.stop_propagation();
-                                        },
-                                        onclick: move |ev: MouseEvent| {
-                                            ev.stop_propagation();
-                                            on_click_wire.call((from_id.clone(), to_id.clone()));
-                                        },
+                                    // Wide hit area for click-to-unwire (skipped for inherited `everyone` edges and during wiring)
+                                    if cuttable {
+                                        path {
+                                            d: "{d}",
+                                            fill: "none",
+                                            stroke: "transparent",
+                                            stroke_width: "14",
+                                            class: "pointer-events-auto cursor-pointer",
+                                            onmouseenter: move |_| hovered_wire.set(Some(wkey_enter.clone())),
+                                            onmouseleave: move |_| {
+                                                if hovered_wire.peek().as_deref() == Some(wkey_leave.as_str()) {
+                                                    hovered_wire.set(None);
+                                                }
+                                            },
+                                            onmousedown: move |ev: MouseEvent| {
+                                                if matches!(ev.trigger_button(), Some(MouseButton::Primary)) && !space_pan {
+                                                    ev.stop_propagation();
+                                                }
+                                            },
+                                            onclick: move |ev: MouseEvent| {
+                                                ev.stop_propagation();
+                                                on_click_wire.call((from_id.clone(), to_id.clone()));
+                                            },
+                                        }
                                     }
                                 }
                             }
@@ -507,6 +517,7 @@ pub fn TopologyArtboard(
                             &wiring_from,
                             Some(WireEndpoint::Peer { name }) if name == &p.name
                         );
+                        let can_accept_wire = false;
                         let border_cls = if is_wiring_src || is_sel {
                             "border-px-crimson ring-1 ring-px-crimson/50 bg-px-hover"
                         } else if is_linked {
@@ -588,9 +599,13 @@ pub fn TopologyArtboard(
                                     move |ev: KeyboardEvent| {
                                         if matches!(ev.key(), Key::Enter) || ev.key().to_string() == " " {
                                             ev.prevent_default();
-                                            let mut s = HashSet::new();
-                                            s.insert(id_key.clone());
-                                            on_select.call(s);
+                                            if can_accept_wire {
+                                                on_complete_wire.call(id_key.clone());
+                                            } else {
+                                                let mut s = HashSet::new();
+                                                s.insert(id_key.clone());
+                                                on_select.call(s);
+                                            }
                                         }
                                     }
                                 },
@@ -625,6 +640,9 @@ pub fn TopologyArtboard(
                                     class: "px-topo-port absolute {port_cls} w-3.5 h-3.5 rounded-full border-2 flex items-center justify-center cursor-crosshair transition",
                                     class: if is_wiring_src { "bg-px-crimson border-px-crimson scale-110" } else { "bg-px-surface border-px-border-strong hover:border-px-crimson hover:bg-px-crimson-soft" },
                                     onmousedown: move |ev: MouseEvent| {
+                                        ev.stop_propagation();
+                                    },
+                                    onkeydown: move |ev: KeyboardEvent| {
                                         ev.stop_propagation();
                                     },
                                     onclick: move |ev: MouseEvent| {
@@ -748,9 +766,13 @@ pub fn TopologyArtboard(
                                     move |ev: KeyboardEvent| {
                                         if matches!(ev.key(), Key::Enter) || ev.key().to_string() == " " {
                                             ev.prevent_default();
-                                            let mut s = HashSet::new();
-                                            s.insert(id_key.clone());
-                                            on_select.call(s);
+                                            if can_accept_wire {
+                                                on_complete_wire.call(id_key.clone());
+                                            } else {
+                                                let mut s = HashSet::new();
+                                                s.insert(id_key.clone());
+                                                on_select.call(s);
+                                            }
                                         }
                                     }
                                 },
@@ -773,6 +795,9 @@ pub fn TopologyArtboard(
                                     class: "px-topo-port absolute {port_cls} w-3.5 h-3.5 rounded-full border-2 cursor-crosshair transition",
                                     class: if is_wiring_src { "bg-px-crimson border-px-crimson scale-110" } else { "bg-px-surface border-px-border-strong hover:border-px-crimson hover:bg-px-crimson-soft" },
                                     onmousedown: move |ev: MouseEvent| {
+                                        ev.stop_propagation();
+                                    },
+                                    onkeydown: move |ev: KeyboardEvent| {
                                         ev.stop_propagation();
                                     },
                                     onclick: move |ev: MouseEvent| {
@@ -885,9 +910,13 @@ pub fn TopologyArtboard(
                                     move |ev: KeyboardEvent| {
                                         if matches!(ev.key(), Key::Enter) || ev.key().to_string() == " " {
                                             ev.prevent_default();
-                                            let mut s = HashSet::new();
-                                            s.insert(id_key.clone());
-                                            on_select.call(s);
+                                            if can_accept_wire {
+                                                on_complete_wire.call(id_key.clone());
+                                            } else {
+                                                let mut s = HashSet::new();
+                                                s.insert(id_key.clone());
+                                                on_select.call(s);
+                                            }
                                         }
                                     }
                                 },
@@ -1027,6 +1056,7 @@ pub fn TopologyArtboard(
                 class: "absolute top-3 right-3 z-10",
                 onmousedown: move |ev: MouseEvent| ev.stop_propagation(),
                 button {
+                    id: "px-topo-panel-btn",
                     r#type: "button",
                     class: "px-topo-hud px-topo-hud-btn px-2.5 py-1.5 rounded-lg font-medium",
                     "aria-expanded": if panel_open { "true" } else { "false" },

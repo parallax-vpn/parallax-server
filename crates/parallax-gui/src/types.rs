@@ -209,6 +209,9 @@ pub struct GrantRow {
     pub log: Option<String>,
     pub log_dns: Option<bool>,
     pub rules: Vec<String>,
+    /// Canonical topology target ID parallel to `rules` (from `parallax_core::gui::rule_target_id`).
+    #[serde(default)]
+    pub rule_targets: Vec<String>,
     pub peers: Vec<String>,
 }
 
@@ -246,14 +249,17 @@ pub struct SetPeerMetaRequest {
     pub tags: Vec<String>,
 }
 
-/// `POST /api/peers/meta/bulk`: apply styling updates across multiple peers.
+/// `POST /api/peers/meta/bulk`: atomically patch color and/or tags across one
+/// or more peers. Set `clear_color: true` to remove color, `color: Some(c)` to
+/// set it, or leave both unset/false to keep the stored color unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BulkPeerMetaRequest {
     pub peers: Vec<String>,
-    /// `None`: leave color unchanged. `Some(None)`: clear color. `Some(Some(c))`: set color.
     #[serde(default)]
-    pub color: Option<Option<String>>,
+    pub color: Option<String>,
+    #[serde(default)]
+    pub clear_color: bool,
     #[serde(default)]
     pub add_tags: Vec<String>,
     #[serde(default)]
@@ -423,6 +429,9 @@ pub struct PeerRow {
     pub everyone_grants: Vec<String>,
     #[serde(default)]
     pub direct_rules: Vec<String>,
+    /// Canonical topology target ID parallel to `direct_rules`.
+    #[serde(default)]
+    pub direct_rule_targets: Vec<String>,
     pub log_level: String,
     pub log_dns: bool,
     pub can_reach_gui: bool,

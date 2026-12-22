@@ -85,12 +85,17 @@ pub fn rename(config: &mut Config, from: &str, to: &str) -> Result<Vec<String>> 
     Ok(changed)
 }
 
-/// Add rules to a grant, after its own.
+/// Add rules to a grant, after its own. Equivalent host-port spellings count
+/// as already present so duplicate spellings cannot coexist.
 pub fn add_rules(config: &mut Config, grant: &str, rules: &[Rule]) -> Result<Added> {
     let grant = grant_mut(config, grant)?;
     let mut out = Added::default();
     for rule in rules {
-        let new = !grant.rules.contains(rule);
+        let key = crate::tier::canonical_rule(rule);
+        let new = !grant
+            .rules
+            .iter()
+            .any(|r| crate::tier::canonical_rule(r) == key);
         if new {
             grant.rules.push(rule.clone());
         }

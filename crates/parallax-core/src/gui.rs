@@ -34,6 +34,7 @@ pub struct PeerAccess {
     pub grants: Vec<String>,
     pub everyone_grants: Vec<String>,
     pub direct_rules: Vec<String>,
+    pub direct_rule_targets: Vec<String>,
     pub log_level: LogLevel,
     pub log_dns: bool,
     pub can_reach_gui: bool,
@@ -225,6 +226,7 @@ pub fn peer_access(model: &Model<'_>, peer: &Peer) -> PeerAccess {
         .unwrap_or_default();
 
     let direct_rules: Vec<String> = peer.rules.iter().map(ToString::to_string).collect();
+    let direct_rule_targets: Vec<String> = peer.rules.iter().map(rule_target_id).collect();
 
     let reaches: Vec<AccessEntry> = tier
         .map(|t| {
@@ -332,6 +334,7 @@ pub fn peer_access(model: &Model<'_>, peer: &Peer) -> PeerAccess {
         grants,
         everyone_grants,
         direct_rules,
+        direct_rule_targets,
         log_level: logging::level(cfg, peer),
         log_dns: logging::dns(cfg, peer),
         can_reach_gui: active
@@ -586,11 +589,12 @@ fn rule_targets(
             },
         )],
         Rule::Host { host, ports } => {
+            let tid = rule_target_id(rule);
             let canonical = tier::canonical_ports(ports);
-            let (tid, subtitle) = if canonical.is_empty() {
-                (format!("target:host:{host}"), "all ports".to_string())
+            let subtitle = if canonical.is_empty() {
+                "all ports".to_string()
             } else {
-                let parts: Vec<String> = canonical
+                canonical
                     .iter()
                     .map(|(proto, first, last)| {
                         if first == last {
@@ -599,11 +603,8 @@ fn rule_targets(
                             format!("{first}-{last}/{proto}")
                         }
                     })
-                    .collect();
-                (
-                    format!("target:host:{host}:{}", parts.join(",")),
-                    parts.join(", "),
-                )
+                    .collect::<Vec<_>>()
+                    .join(", ")
             };
             targets_map
                 .entry(tid.clone())
