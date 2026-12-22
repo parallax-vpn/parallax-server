@@ -288,7 +288,7 @@ async fn serve(opts: Options) -> anyhow::Result<()> {
             let _ = done_tx.send(());
         })
         .context("starting the engine thread")?;
-    let (routes, gui_auth) = match ready_rx.await {
+    let (routes, gui_auth, gui_workspace) = match ready_rx.await {
         Ok(Ok(started)) => started,
         Ok(Err(failed)) => {
             if let Some((config, before)) = failed.added {
@@ -347,6 +347,7 @@ async fn serve(opts: Options) -> anyhow::Result<()> {
         tx.clone(),
         views.clone(),
         gui_auth.clone(),
+        gui_workspace,
         Arc::clone(&logs),
         Arc::clone(&setup_token),
         gui_rx,
@@ -1527,10 +1528,12 @@ impl GuiControl {
 /// connections close before the firewall drops the old `Rule::Gui` rule
 /// (#161), and bind failures are logged and retried without tearing down the
 /// gateway.
+#[allow(clippy::too_many_arguments)]
 async fn supervise_gui(
     tx: mpsc::UnboundedSender<Msg>,
     views: Views,
     auth: parallax_store::gui_auth::GuiAuthStore,
+    workspace: parallax_store::gui_workspace::GuiWorkspaceStore,
     logs: collector::Slot,
     setup_token: Arc<parallax_gui::SetupToken>,
     mut cmds: mpsc::UnboundedReceiver<GuiCommand>,
@@ -1706,6 +1709,7 @@ async fn supervise_gui(
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let state = parallax_gui::server::GuiState::new(
             auth.clone(),
+            workspace.clone(),
             Arc::clone(&backend),
             addr.to_string(),
             addr.ip().is_loopback(),
@@ -1789,6 +1793,7 @@ async fn supervise_gui(
 type EngineStarted = (
     (ProxyRoutes, DnsRoutes),
     parallax_store::gui_auth::GuiAuthStore,
+    parallax_store::gui_workspace::GuiWorkspaceStore,
 );
 
 fn engine_thread(
@@ -1841,11 +1846,12 @@ fn engine_thread(
         return;
     }
     let gui_auth = engine.store.gui_auth();
+    let gui_workspace = engine.store.gui_workspace();
     let routes = engine
         .proxy_routes
         .clone()
         .zip(engine.dns_routes.clone())
-        .map(|r| (r, gui_auth))
+        .map(|r| (r, gui_auth, gui_workspace))
         .ok_or_else(|| anyhow!("the first apply made no proxy or DNS routes").into());
     let _ = ready.send(routes);
     // With its channel gone, nothing said otherwise.
@@ -3818,11 +3824,11 @@ mod tests {
         JoinHandle<()>,
     ) {
         let db_path = dir.path().join("parallax.db");
-        let auth = rt.block_on(async {
+        let (auth, workspace) = rt.block_on(async {
             let mut store = Store::create(&db_path).await.unwrap();
             let cfg = parallax_core::testing::canonical_config();
             store.save(&cfg).await.unwrap();
-            store.gui_auth()
+            (store.gui_auth(), store.gui_workspace())
         });
         let (msg_tx, _msg_rx) = mpsc::unbounded_channel();
         let (publish, views) = watch::channel(None);
@@ -3834,6 +3840,7 @@ mod tests {
             msg_tx,
             views,
             auth,
+            workspace,
             logs,
             setup_token,
             cmd_rx,

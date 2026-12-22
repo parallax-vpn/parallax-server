@@ -350,6 +350,35 @@ pub fn AppShell(
     // (only the browser build reads it back here; the server render just provides it)
     #[allow(unused_mut, unused_variables)]
     let mut peer_icons = use_context_provider(|| Signal::new(crate::types::PeerIcons::new()));
+    #[allow(unused_mut, unused_variables)]
+    let mut topo_ws = use_signal(crate::types::TopologyWorkspaceDto::default);
+    #[allow(unused_mut, unused_variables)]
+    let mut topo_ws_loaded = use_signal(|| false);
+    #[allow(unused_mut, unused_variables)]
+    let mut topo_ws_err = use_signal(|| Option::<String>::None);
+    let reload_topo_ws = Callback::new(move |()| {
+        #[cfg(feature = "web")]
+        spawn(async move {
+            topo_ws_err.set(None);
+            match crate::client::get_json::<crate::types::TopologyWorkspaceDto>("/api/workspace")
+                .await
+            {
+                Ok(ws) => {
+                    topo_ws.set(ws);
+                    topo_ws_loaded.set(true);
+                }
+                Err(e) => {
+                    topo_ws_err.set(Some(e.message));
+                }
+            }
+        });
+    });
+    use_context_provider(|| super::topology::TopologyWorkspaceCtx {
+        data: topo_ws,
+        loaded: topo_ws_loaded,
+        error: topo_ws_err,
+        reload: reload_topo_ws,
+    });
     #[allow(unused_mut)]
     let mut logs_loading = use_signal(|| false);
     #[allow(unused_mut)]
@@ -402,6 +431,26 @@ pub fn AppShell(
     let mut modal_return_focus = use_signal(|| Option::<String>::None);
     #[cfg(feature = "web")]
     let mut last_active_tabs = use_signal(Vec::<TabId>::new);
+
+    use_context_provider(|| {
+        super::topology::SnapshotRefresh(Callback::new(move |()| {
+            #[cfg(feature = "web")]
+            {
+                let req_id = (*snap_req_seq.peek()).wrapping_add(1);
+                snap_req_seq.set(req_id);
+                spawn(async move {
+                    match crate::client::get_json::<DashboardSnapshot>("/api/snapshot").await {
+                        Ok(snap) => {
+                            if *snap_req_seq.peek() == req_id {
+                                snapshot.set(Some(snap));
+                            }
+                        }
+                        Err(e) => error_banner.set(Some(e.message)),
+                    }
+                });
+            }
+        }))
+    });
 
     use_context_provider(|| super::settings::AccountSync {
         on_password_changed: Callback::new(move |()| {
@@ -1204,6 +1253,7 @@ pub fn AppShell(
                         {
                             peer_icons.set(icons);
                         }
+                        reload_topo_ws.call(());
                         for filter in workspace.peek().visible_log_filters() {
                             fetch_logs((!filter.is_empty()).then_some(filter));
                         }
@@ -1341,6 +1391,7 @@ pub fn AppShell(
                             {
                                 icons_sig.set(fresh_icons);
                             }
+                            reload_topo_ws.call(());
                             let filters = ws_sig.peek().visible_log_filters();
                             for peer in filters {
                                 let fseq = log_seqs_sig
@@ -1529,6 +1580,7 @@ pub fn AppShell(
                             {
                                 peer_icons.set(icons);
                             }
+                            reload_topo_ws.call(());
                             for filter in workspace.peek().visible_log_filters() {
                                 fetch_logs((!filter.is_empty()).then_some(filter));
                             }
@@ -1567,7 +1619,7 @@ pub fn AppShell(
             let show_drawer = is_inspector_open
                 && insp_tab
                     .as_ref()
-                    .is_some_and(|t| matches!(t.view, NavView::Topology | NavView::Peers))
+                    .is_some_and(|t| matches!(t.view, NavView::Peers))
                 && (active_sel_node.is_some() || active_sel_peer.is_some());
 
             let rev_text = snap_opt
@@ -2873,7 +2925,7 @@ fn PaneLeafView(
     let owns_inspector = host.panes.read().contains(&pane_id);
     let selection = active_tab
         .as_ref()
-        .filter(|t| matches!(t.view, NavView::Topology | NavView::Peers))
+        .filter(|t| matches!(t.view, NavView::Peers))
         .map(|t| (t.selected_node.clone(), t.selected_peer.clone()))
         .filter(|(n, p)| n.is_some() || p.is_some());
     let inspector_here = owns_inspector && selection.is_some();
@@ -3137,11 +3189,11 @@ fn PaneViewBody(
         }
         NavView::Topology => rsx! {
             TopologyPanel {
-                topology: snap.topology.clone(),
+                key: "topo-{tab.id}",
+                snap,
                 selected_node: tab.selected_node.clone(),
-                inspector_open,
                 on_select: move |id| on_select_node.call((pane_id, id)),
-                on_open_inspector: move |_| on_open_inspector.call(pane_id),
+                on_jump_logs: move |peer| on_open_logs.call(Some(peer)),
             }
         },
         NavView::Peers => rsx! {

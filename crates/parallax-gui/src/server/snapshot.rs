@@ -199,6 +199,7 @@ pub fn build_snapshot(view: &SnapshotView) -> Result<DashboardSnapshot, String> 
                 log: g.log.map(|l| format!("{l:?}").to_ascii_lowercase()),
                 log_dns: g.log_dns,
                 rules: g.rules.iter().map(ToString::to_string).collect(),
+                rule_targets: g.rules.iter().map(gui::rule_target_id).collect(),
                 peers,
             }
         })
@@ -221,6 +222,7 @@ pub fn build_snapshot(view: &SnapshotView) -> Result<DashboardSnapshot, String> 
             grants: pa.grants,
             everyone_grants: pa.everyone_grants,
             direct_rules: pa.direct_rules,
+            direct_rule_targets: pa.direct_rule_targets,
             log_level: format!("{:?}", pa.log_level).to_ascii_lowercase(),
             log_dns: pa.log_dns,
             can_reach_gui: pa.can_reach_gui,

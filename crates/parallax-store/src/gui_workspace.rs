@@ -26,6 +26,21 @@ pub struct PeerMeta {
     pub tags: Vec<String>,
 }
 
+/// How a bulk metadata patch updates a peer's accent color.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColorPatch<'a> {
+    Keep,
+    Clear,
+    Set(&'a str),
+}
+
+/// Outcome of [`GuiWorkspaceStore::bulk_update_peer_meta`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BulkMetaOutcome {
+    Updated,
+    MissingPeer(String),
+}
+
 /// Topology artboard orientation persisted with a saved layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutOrientation {
@@ -299,6 +314,122 @@ impl GuiWorkspaceStore {
         }
         .await;
         finish_tx(&conn, res).await
+    }
+
+    /// Atomically patch color and/or add/remove tags across one or more peers
+    /// in a single `BEGIN IMMEDIATE` transaction.
+    ///
+    /// If any peer does not exist (`Ok(BulkMetaOutcome::MissingPeer(_))`) or
+    /// any merged tag list fails validation (such as exceeding 16 tags), the
+    /// entire transaction rolls back and no peer is modified.
+    pub async fn bulk_update_peer_meta(
+        &self,
+        peers: &[String],
+        color: ColorPatch<'_>,
+        add_tags: &[String],
+        remove_tags: &[String],
+    ) -> Result<BulkMetaOutcome> {
+        if peers.is_empty() {
+            return Err(Error::Invalid("select at least one peer".into()));
+        }
+        if let ColorPatch::Set(c) = color {
+            validate_color(c)?;
+        }
+        let add_tags = validate_tags(add_tags)?;
+        let remove_tags = validate_tags(remove_tags)?;
+
+        let mut unique_peers: Vec<&str> = Vec::with_capacity(peers.len());
+        let mut seen = BTreeSet::new();
+        for p in peers {
+            if seen.insert(p.as_str()) {
+                unique_peers.push(p.as_str());
+            }
+        }
+
+        let conn = self.connect().await?;
+        conn.execute("BEGIN IMMEDIATE", ()).await?;
+        let res = async {
+            // Resolve every peer and compute + validate all merged tag lists
+            // before executing any writes.
+            let mut planned: Vec<(i64, Vec<String>)> = Vec::with_capacity(unique_peers.len());
+            for &peer_name in &unique_peers {
+                let mut rows = conn
+                    .query("SELECT id FROM peers WHERE name = ?1", (peer_name,))
+                    .await?;
+                let peer_id = rows.next().await?.map(|r| r.get::<i64>(0)).transpose()?;
+                drop(rows);
+                let Some(peer_id) = peer_id else {
+                    return Ok(BulkMetaOutcome::MissingPeer(peer_name.to_string()));
+                };
+
+                let mut tag_rows = conn
+                    .query(
+                        "SELECT tag FROM gui_peer_tags WHERE peer_id = ?1 ORDER BY position ASC",
+                        (peer_id,),
+                    )
+                    .await?;
+                let mut existing = Vec::new();
+                while let Some(row) = tag_rows.next().await? {
+                    existing.push(row.get::<String>(0)?);
+                }
+                drop(tag_rows);
+
+                let mut next_tags: Vec<String> = existing
+                    .into_iter()
+                    .filter(|t| !remove_tags.contains(t))
+                    .collect();
+                for t in &add_tags {
+                    if !next_tags.contains(t) {
+                        next_tags.push(t.clone());
+                    }
+                }
+                let next_tags = validate_tags(&next_tags)?;
+                planned.push((peer_id, next_tags));
+            }
+
+            for (peer_id, next_tags) in planned {
+                match color {
+                    ColorPatch::Keep => {}
+                    ColorPatch::Clear => {
+                        conn.execute("DELETE FROM gui_peer_meta WHERE peer_id = ?1", (peer_id,))
+                            .await?;
+                    }
+                    ColorPatch::Set(c) => {
+                        conn.execute(
+                            "INSERT INTO gui_peer_meta (peer_id, color)
+                             VALUES (?1, ?2)
+                             ON CONFLICT(peer_id) DO UPDATE SET color = excluded.color",
+                            (peer_id, c),
+                        )
+                        .await?;
+                    }
+                }
+                if !add_tags.is_empty() || !remove_tags.is_empty() {
+                    conn.execute("DELETE FROM gui_peer_tags WHERE peer_id = ?1", (peer_id,))
+                        .await?;
+                    for (pos, tag) in (0_i64..).zip(&next_tags) {
+                        conn.execute(
+                            "INSERT INTO gui_peer_tags (peer_id, position, tag)
+                             VALUES (?1, ?2, ?3)",
+                            (peer_id, pos, tag.as_str()),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Ok(BulkMetaOutcome::Updated)
+        }
+        .await;
+        match &res {
+            Ok(BulkMetaOutcome::Updated) => {
+                conn.execute("COMMIT", ()).await?;
+                res
+            }
+            _ => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                res
+            }
+        }
     }
 
     /// All saved topology filter views, ordered by name.
@@ -635,5 +766,51 @@ mod tests {
         assert!(!ws.delete_view(v1_upd.id).await.unwrap());
         assert!(ws.delete_layout(l1_upd.id).await.unwrap());
         assert!(!ws.delete_layout(l1_upd.id).await.unwrap());
+
+        // Atomic bulk_update_peer_meta: if the second peer would exceed 16 tags,
+        // the entire transaction rolls back and the first peer is untouched.
+        let sixteen: Vec<String> = (1..=16).map(|i| format!("t{i}")).collect();
+        assert!(ws
+            .set_peer_meta("router", Some("amber"), &sixteen)
+            .await
+            .unwrap());
+        let before = ws.peer_meta().await.unwrap();
+        let err = ws
+            .bulk_update_peer_meta(
+                &["laptop".into(), "router".into()],
+                ColorPatch::Set("emerald"),
+                &["t17".into()],
+                &[],
+            )
+            .await;
+        assert!(err.is_err());
+        assert_eq!(ws.peer_meta().await.unwrap(), before);
+
+        // Missing peer rolls back the entire batch.
+        let res = ws
+            .bulk_update_peer_meta(
+                &["laptop".into(), "ghost".into()],
+                ColorPatch::Clear,
+                &[],
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(res, BulkMetaOutcome::MissingPeer("ghost".into()));
+        assert_eq!(ws.peer_meta().await.unwrap(), before);
+
+        // ColorPatch::Clear clears color while keeping tags intact.
+        let res = ws
+            .bulk_update_peer_meta(&["laptop".into()], ColorPatch::Clear, &[], &[])
+            .await
+            .unwrap();
+        assert_eq!(res, BulkMetaOutcome::Updated);
+        let after = ws.peer_meta().await.unwrap();
+        let laptop = after.iter().find(|m| m.peer == "laptop").unwrap();
+        assert_eq!(laptop.color, None);
+        assert_eq!(
+            laptop.tags,
+            vec!["personal".to_string(), "work".to_string()]
+        );
     }
 }

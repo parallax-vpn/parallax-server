@@ -872,3 +872,98 @@ nav.px-rail.px-rail-drag .px-rail-label .px-ch { transition: none; }
 }
 @keyframes px-insp-slide { from { transform: translateX(28px); opacity: 0; } to { transform: none; opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .px-insp.px-insp-pane { animation: none; } }
+
+/* ── Interactive Topology Artboard & Peer Accents (Step 17g-2) ─────────────── */
+:root {
+  --px-accent-sky: #38bdf8;
+  --px-accent-violet: #a78bfa;
+  --px-accent-rose: #fb7185;
+  --px-accent-amber: #fbbf24;
+  --px-accent-emerald: #34d399;
+  --px-accent-slate: #94a3b8;
+  --px-topo-dot: rgba(255, 255, 255, 0.085);
+  --px-topo-hud-bg: rgba(24, 24, 24, 0.84);
+}
+.light {
+  --px-accent-sky: #0284c7;
+  --px-accent-violet: #7c3aed;
+  --px-accent-rose: #e11d48;
+  --px-accent-amber: #d97706;
+  --px-accent-emerald: #059669;
+  --px-accent-slate: #475569;
+  --px-topo-dot: rgba(20, 21, 24, 0.11);
+  --px-topo-hud-bg: rgba(255, 255, 255, 0.88);
+}
+
+/* Full-bleed pane framing for the interactive topology canvas (desktop & mobile). */
+.px-pane .px-pane-scroll:has(.px-topo-root) {
+  padding: 0;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+  display: flex;
+  flex-direction: column;
+}
+@media (max-width: 767px) {
+  main:has(> .px-topo-root) {
+    padding: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+}
+.px-pane .px-pane-scroll:has(.px-topo-root) > .px-page-title {
+  margin: 0;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--px-border);
+  background: var(--px-surface);
+  flex-shrink: 0;
+}
+
+.px-topo-stage {
+  container-type: inline-size;
+  background-color: var(--px-canvas);
+  background-image: radial-gradient(circle, var(--px-topo-dot) 1.25px, transparent 1.25px);
+}
+@container (max-width: 520px) {
+  .px-topo-minimap { display: none !important; }
+}
+
+.px-topo-hud {
+  background: var(--px-topo-hud-bg);
+  border: 1px solid var(--px-border);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: var(--px-shadow-card);
+}
+
+.px-topo-hud-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--px-ink-2);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.px-topo-hud-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+@media (hover: hover) and (pointer: fine) {
+  .px-topo-hud-btn:not(:disabled):hover {
+    background: var(--px-hover);
+    color: var(--px-ink);
+  }
+}
+
+.px-topo-card {
+  box-shadow: var(--px-shadow-card);
+}
+.px-accent-sky { border-left: 3px solid var(--px-accent-sky) !important; }
+.px-accent-violet { border-left: 3px solid var(--px-accent-violet) !important; }
+.px-accent-rose { border-left: 3px solid var(--px-accent-rose) !important; }
+.px-accent-amber { border-left: 3px solid var(--px-accent-amber) !important; }
+.px-accent-emerald { border-left: 3px solid var(--px-accent-emerald) !important; }
+.px-accent-slate { border-left: 3px solid var(--px-accent-slate) !important; }

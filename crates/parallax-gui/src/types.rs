@@ -209,7 +209,198 @@ pub struct GrantRow {
     pub log: Option<String>,
     pub log_dns: Option<bool>,
     pub rules: Vec<String>,
+    /// Canonical topology target ID parallel to `rules` (from `parallax_core::gui::rule_target_id`).
+    #[serde(default)]
+    pub rule_targets: Vec<String>,
     pub peers: Vec<String>,
+}
+
+/// Canonical peer accent color keys paired with display labels (matches
+/// `parallax_store::gui_workspace::PEER_COLORS`).
+pub const PEER_COLORS: [(&str, &str); 6] = [
+    ("sky", "Sky"),
+    ("violet", "Violet"),
+    ("rose", "Rose"),
+    ("amber", "Amber"),
+    ("emerald", "Emerald"),
+    ("slate", "Slate"),
+];
+
+/// Presentation metadata for one peer (`color` and ordered `tags`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerMetaDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// Peer name -> presentation metadata (`color`, `tags`).
+pub type PeerMetaMap = std::collections::BTreeMap<String, PeerMetaDto>;
+
+/// `POST /api/peers/meta`: set or clear a peer's color and tags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPeerMetaRequest {
+    pub peer: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// `POST /api/peers/meta/bulk`: atomically patch color and/or tags across one
+/// or more peers. Set `clear_color: true` to remove color, `color: Some(c)` to
+/// set it, or leave both unset/false to keep the stored color unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkPeerMetaRequest {
+    pub peers: Vec<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub clear_color: bool,
+    #[serde(default)]
+    pub add_tags: Vec<String>,
+    #[serde(default)]
+    pub remove_tags: Vec<String>,
+}
+
+/// One saved topology filter preset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedViewDto {
+    pub id: i64,
+    pub name: String,
+    pub filter: serde_json::Value,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// `POST /api/workspace/views`: create or update a saved filter view by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveViewRequest {
+    pub name: String,
+    pub filter: serde_json::Value,
+}
+
+/// One saved topology node coordinate snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedLayoutDto {
+    pub id: i64,
+    pub name: String,
+    pub orientation: String,
+    pub positions: serde_json::Value,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// `POST /api/workspace/layouts`: create or update a saved node layout by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveLayoutRequest {
+    pub name: String,
+    pub orientation: String,
+    pub positions: serde_json::Value,
+}
+
+/// Combined GUI workspace state returned by `GET /api/workspace`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyWorkspaceDto {
+    pub peer_meta: PeerMetaMap,
+    pub views: Vec<SavedViewDto>,
+    pub layouts: Vec<SavedLayoutDto>,
+}
+
+/// Source endpoint when creating a wire in the topology.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WireEndpoint {
+    Peer { name: String },
+    Grant { name: String },
+}
+
+/// Destination endpoint when creating a wire in the topology.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WireTarget {
+    Grant {
+        name: String,
+    },
+    Network {
+        name: String,
+    },
+    Service {
+        name: String,
+    },
+    Host {
+        host: String,
+        #[serde(default)]
+        ports: Vec<String>,
+    },
+    AllNetworks,
+    Internet,
+    PublicDns,
+    Gui,
+}
+
+/// `POST /api/topology/wire[/plan]`: connect a peer or grant to a target or grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopologyWireRequest {
+    pub revision: u64,
+    pub from: WireEndpoint,
+    pub to: WireTarget,
+}
+
+/// `POST /api/topology/unwire[/plan]`: cut a direct wire, detach a grant, or remove a rule from a grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopologyUnwireRequest {
+    pub revision: u64,
+    pub from: String,
+    pub to: String,
+}
+
+/// `POST /api/peers/access/copy[/plan]`: copy grants and/or direct rules between peers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopyPeerAccessRequest {
+    pub revision: u64,
+    pub from_peer: String,
+    pub to_peer: String,
+    #[serde(default = "default_true")]
+    pub copy_grants: bool,
+    #[serde(default = "default_true")]
+    pub copy_rules: bool,
+}
+
+/// `POST /api/peers/rules/promote[/plan]`: promote a peer's direct rules to a new shared grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromotePeerRulesRequest {
+    pub revision: u64,
+    pub peer: String,
+    pub grant_name: String,
+    #[serde(default)]
+    pub also_attach: Vec<String>,
+}
+
+/// `POST /api/peers/grants/attach[/plan]`: attach a shared grant to one or more peers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttachGrantPeersRequest {
+    pub revision: u64,
+    pub grant: String,
+    pub peers: Vec<String>,
+}
+
+/// Validated topology mutation preview including affected peer blast-radius metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyPlanResponse {
+    pub plan: PlanPreview,
+    pub affected_peers: Vec<String>,
+    pub summary: String,
 }
 
 /// The device icon chosen for each peer (`GET /api/peer-icons`): peer name to icon key. A peer
@@ -238,6 +429,9 @@ pub struct PeerRow {
     pub everyone_grants: Vec<String>,
     #[serde(default)]
     pub direct_rules: Vec<String>,
+    /// Canonical topology target ID parallel to `direct_rules`.
+    #[serde(default)]
+    pub direct_rule_targets: Vec<String>,
     pub log_level: String,
     pub log_dns: bool,
     pub can_reach_gui: bool,
