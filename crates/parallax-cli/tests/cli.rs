@@ -756,7 +756,7 @@ fn a_backup_restores_what_changed_since() {
     let file = s.backups().pop().unwrap();
     let (ok, out, _) = s.run(&["backup", "list"]);
     assert!(
-        ok && out.contains("encrypted") && out.contains("schema 11"),
+        ok && out.contains("encrypted") && out.contains("schema 12"),
         "{out}"
     );
 
@@ -1055,4 +1055,98 @@ fn file_writes_and_removes_as_whoever_runs_it() {
     assert_eq!(again.code(), Some(4));
     let gone = s.command(&["file", "read", &path]).status().unwrap();
     assert_eq!(gone.code(), Some(4));
+}
+
+#[test]
+fn peer_direct_rules_copy_access_and_promote_cli() {
+    let s = Scratch::new("direct-rules");
+    s.import();
+    let ok = |args: &[&str]| {
+        let (ok, out, err) = s.run(args);
+        assert!(ok, "parallax {args:?} failed: {err}");
+        out
+    };
+    let refused = |args: &[&str]| {
+        let (ok, out, err) = s.run(args);
+        assert!(!ok, "parallax {args:?} should fail: {out}");
+        err
+    };
+
+    // Add direct rules to sister-phone and verify `peer show` reports them + provenance.
+    let out = ok(&[
+        "peer",
+        "rules",
+        "sister-phone",
+        "add",
+        "host:192.168.1.9:445/tcp",
+        "public_dns",
+    ]);
+    assert!(out.contains("added direct rule host:192.168.1.9:445/tcp"));
+    assert!(out.contains("added direct rule public_dns"));
+
+    let shown = ok(&["peer", "show", "sister-phone"]);
+    assert!(shown.contains("grants=family "), "{shown}");
+    assert!(
+        shown.contains("direct rules: host:192.168.1.9:445/tcp, public_dns"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("reaches service immich (443/tcp) as 198.18.1.5/32  [via family]"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("reaches host 192.168.1.9 (445/tcp) as 198.18.1.9/32  [direct]"),
+        "{shown}"
+    );
+
+    // Removing a missing direct rule is refused atomically.
+    let err = refused(&["peer", "rules", "sister-phone", "remove", "internet"]);
+    assert!(err.contains("has no direct rule internet"), "{err}");
+
+    // Copy only direct rules to laptop.
+    let out = ok(&[
+        "peer",
+        "copy-access",
+        "sister-phone",
+        "laptop",
+        "--rules-only",
+    ]);
+    assert!(out.contains("added direct rule host:192.168.1.9:445/tcp to 'laptop'"));
+    let laptop = ok(&["peer", "show", "laptop"]);
+    assert!(laptop.contains("grants=personal "), "{laptop}");
+    assert!(
+        laptop.contains("direct rules: host:192.168.1.9:445/tcp, public_dns"),
+        "{laptop}"
+    );
+
+    // Clear laptop's direct rules with `peer rules set` (empty).
+    ok(&["peer", "rules", "laptop", "set"]);
+    assert!(!ok(&["peer", "show", "laptop"]).contains("direct rules:"));
+
+    // Promote sister-phone's direct rules into a shared grant and attach to laptop.
+    let out = ok(&[
+        "peer",
+        "promote",
+        "sister-phone",
+        "--grant",
+        "nas-smb",
+        "--attach",
+        "laptop",
+    ]);
+    assert!(out.contains("promoted 2 direct rule(s) from 'sister-phone' into grant 'nas-smb'"));
+    let sister_after = ok(&["peer", "show", "sister-phone"]);
+    assert!(
+        sister_after.contains("grants=family,nas-smb "),
+        "{sister_after}"
+    );
+    assert!(!sister_after.contains("direct rules:"), "{sister_after}");
+    assert!(sister_after.contains("[via nas-smb]"), "{sister_after}");
+    assert!(ok(&["peer", "show", "laptop"]).contains("grants=personal,nas-smb "));
+
+    // Promoting again fails cleanly because sister-phone has no direct rules left.
+    let err = refused(&["peer", "promote", "sister-phone", "--grant", "empty"]);
+    assert!(err.contains("no direct rules"), "{err}");
+
+    let (valid, _, err) = s.run(&["validate"]);
+    assert!(valid, "{err}");
 }

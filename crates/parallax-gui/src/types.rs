@@ -205,7 +205,6 @@ pub struct ServiceRow {
 pub struct GrantRow {
     pub name: String,
     pub everyone: bool,
-    pub direct: bool,
     pub has_gui: bool,
     pub log: Option<String>,
     pub log_dns: Option<bool>,
@@ -237,6 +236,8 @@ pub struct PeerRow {
     pub tier_label: Option<String>,
     pub grants: Vec<String>,
     pub everyone_grants: Vec<String>,
+    #[serde(default)]
+    pub direct_rules: Vec<String>,
     pub log_level: String,
     pub log_dns: bool,
     pub can_reach_gui: bool,
@@ -254,6 +255,8 @@ pub struct ReachRow {
     pub real: Option<String>,
     pub ports: String,
     pub mode: String,
+    #[serde(default)]
+    pub sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,7 +291,6 @@ pub struct TopoGrant {
     pub id: String,
     pub name: String,
     pub everyone: bool,
-    pub direct: bool,
     pub has_gui: bool,
     pub attached_count: usize,
     pub subtitle: String,

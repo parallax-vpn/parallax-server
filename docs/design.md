@@ -13,8 +13,8 @@ crates/parallax-core/           pure library, no I/O of its own
   src/model/                    serde types: Config, ServerConfig, Network, Service,
                                 Grant, Rule, Peer (+ Platform); legacy.rs reads
                                 template-era TOML
-  src/tier.rs                   peers with the same grants form a tier
-  src/grants.rs                 changing grants and who has them (CLI, later GUI)
+  src/tier.rs                   tiers: grant-only peers by grant set, direct-rule peers by canonical rule set
+  src/grants.rs                 changing grants, direct peer rules, copy-access and promote (CLI, GUI)
   src/gui.rs                    read-only peer access summary and topology graph view models
   src/headscale.rs              Headscale's users and nodes, read through its API (ADR 0014);
                                 keeping its policy (ADR 0017)
@@ -41,7 +41,7 @@ crates/parallax-gui/            embedded web GUI (Axum + Dioxus SSR + Tailwind C
 crates/parallax-gui-web/        WebAssembly browser client bundled into parallax-gui
 crates/parallax-cli/            `parallax` binary (daemon, status, validate, plan,
                                 generate, apply, keygen, config import/export/edit,
-                                backup, grant, gui password, peer add/remove/show/grants,
+                                backup, grant, gui password, peer add/remove/show/grants/rules/copy-access/promote,
                                 export, doctor);
                                 src/daemon.rs and src/protocol.rs: the daemon and
                                 its socket protocol
@@ -103,13 +103,14 @@ pub struct Grant {
 }
 
 #[serde(tag = "kind")]
-pub enum Rule { AllNetworks, Network{name}, Host{host, ports}, Service{name}, Internet, PublicDns }
+pub enum Rule { AllNetworks, Network{name}, Host{host, ports}, Service{name}, Internet, PublicDns, Gui }
 pub enum DnsMode { Split, TunnelWide, None }
 pub enum AllowedIpsStrategy { MappedSubnets, GrantsOnly, FullTunnel }
 
 pub struct Peer {
     pub name: String,
     pub grants: Vec<String>,             // besides every `everyone` grant
+    pub rules: Vec<Rule>,                // direct per-peer rules (ADR 0020; skipped in TOML when empty)
     pub log: Option<LogLevel>,           // its own log level, over its grants'
     pub log_dns: Option<bool>,           // its own DNS query logging, over its grants'
     pub transport: TransportKind,        // WireGuard | Tailscale (a device fact)
@@ -122,11 +123,14 @@ pub struct Peer {
 }
 ```
 
-Access is named grants (ADR 0010). A peer has any number of them and
-reaches the union of their rules plus every `everyone` grant; rules only
-add. Peers with the same effective grants form a **tier** (`tier.rs`), and
-every generator works per tier: one firewall chain, one DNS and one proxy
-entry each, built from the union. A WireGuard peer's address is the lowest
+Access is named shared grants (ADR 0010) plus optional direct per-peer rules
+(ADR 0020). A peer reaches the union of its direct `rules`, its attached
+`grants`, and every `everyone` grant; rules only add. Grant-only peers with the
+same grant set form a **tier** (`tier.rs`), preserving ADR 0010 tier labels and
+numbering; peers with direct rules group by their canonical effective rule set
+(so peers with identical copied direct rules still share one tier). Every
+generator works per tier: one firewall chain, one DNS and one proxy entry each,
+built from the union. A WireGuard peer's address is the lowest
 free one of the supernet and says nothing about access, so changing its
 grants changes neither the address nor its client config (except
 `AllowedIPs` under `grants_only`). How the client is set up (DNS mode,

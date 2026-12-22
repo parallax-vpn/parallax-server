@@ -333,6 +333,37 @@ enum PeerCommand {
         #[command(subcommand)]
         change: PeerGrants,
     },
+    /// Change a peer's direct rules (ADR 0020). Direct rules affect only this
+    /// peer and combine with its shared and `everyone` grants.
+    Rules {
+        peer: String,
+        #[command(subcommand)]
+        change: PeerRules,
+    },
+    /// Copy a peer's shared grants and/or direct rules onto another peer as an
+    /// independent copy.
+    CopyAccess {
+        from: String,
+        to: String,
+        /// Copy only shared grants (skip direct rules).
+        #[arg(long, conflicts_with = "rules_only")]
+        grants_only: bool,
+        /// Copy only direct rules (skip shared grants).
+        #[arg(long, conflicts_with = "grants_only")]
+        rules_only: bool,
+    },
+    /// Promote a peer's direct rules into a new named shared grant, clear the
+    /// peer's direct rules, and attach the new grant to it (and any `--attach`
+    /// peers).
+    Promote {
+        peer: String,
+        /// Name of the new shared grant to create.
+        #[arg(long)]
+        grant: String,
+        /// Additional peers to attach the new grant to (repeat or comma-separate).
+        #[arg(long = "attach", value_delimiter = ',')]
+        attach: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -352,6 +383,25 @@ enum PeerGrants {
         #[arg(required = true, value_delimiter = ',')]
         grants: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum PeerRules {
+    /// Add direct rules to this peer.
+    #[command(after_help = RULE_HELP)]
+    Add {
+        #[arg(required = true)]
+        rules: Vec<Rule>,
+    },
+    /// Remove direct rules from this peer, written as `peer show` lists them.
+    #[command(after_help = RULE_HELP)]
+    Remove {
+        #[arg(required = true)]
+        rules: Vec<Rule>,
+    },
+    /// Replace this peer's direct rules (none clears all direct rules).
+    #[command(after_help = RULE_HELP)]
+    Set { rules: Vec<Rule> },
 }
 
 /// A rule on the command line: `all_networks`, `internet`, `public_dns`,
@@ -2890,6 +2940,60 @@ fn peer_grants(ctx: &Ctx, peer: &str, change: PeerGrants) -> anyhow::Result<()> 
     }
 }
 
+fn peer_rules(ctx: &Ctx, peer: &str, change: PeerRules) -> anyhow::Result<()> {
+    let show = |config: &Config| -> String {
+        let own = config
+            .peer(peer)
+            .map(|p| p.rules.as_slice())
+            .unwrap_or_default();
+        if own.is_empty() {
+            format!("'{peer}' now has no direct rules")
+        } else {
+            format!(
+                "'{peer}' now has direct rules: {}",
+                own.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    };
+    match change {
+        PeerRules::Set { rules } => grant_change(
+            ctx,
+            |c| {
+                grants::peer_set_rules(c, peer, &rules)?;
+                Ok(show(c))
+            },
+            |line| outln!("{line}"),
+        ),
+        PeerRules::Add { rules } => grant_change(
+            ctx,
+            |c| {
+                let added = grants::peer_add_rules(c, peer, &rules)?;
+                Ok((added, show(c)))
+            },
+            |(added, line)| {
+                print_added(
+                    added,
+                    |r| format!("added direct rule {r} to '{peer}'"),
+                    |r| format!("'{peer}' already has direct rule {r}"),
+                )?;
+                outln!("{line}")?;
+                Ok(())
+            },
+        ),
+        PeerRules::Remove { rules } => grant_change(
+            ctx,
+            |c| {
+                grants::peer_remove_rules(c, peer, &rules)?;
+                Ok(show(c))
+            },
+            |line| outln!("{line}"),
+        ),
+    }
+}
+
 fn peer_command(ctx: &Ctx, command: PeerCommand) -> anyhow::Result<()> {
     match command {
         PeerCommand::Add {
@@ -3015,6 +3119,72 @@ fn peer_command(ctx: &Ctx, command: PeerCommand) -> anyhow::Result<()> {
             }
         }
         PeerCommand::Grants { peer, change } => peer_grants(ctx, &peer, change)?,
+        PeerCommand::Rules { peer, change } => peer_rules(ctx, &peer, change)?,
+        PeerCommand::CopyAccess {
+            from,
+            to,
+            grants_only,
+            rules_only,
+        } => {
+            let copy_grants = !rules_only;
+            let copy_rules = !grants_only;
+            grant_change(
+                ctx,
+                |c| {
+                    Ok(grants::copy_peer_access(
+                        c,
+                        &from,
+                        &to,
+                        copy_grants,
+                        copy_rules,
+                    )?)
+                },
+                |outcome| {
+                    print_added(
+                        &outcome.grants,
+                        |g| format!("attached grant '{g}' to '{to}'"),
+                        |g| format!("'{to}' already has grant '{g}'"),
+                    )?;
+                    print_added(
+                        &outcome.rules,
+                        |r| format!("added direct rule {r} to '{to}'"),
+                        |r| format!("'{to}' already has direct rule {r}"),
+                    )?;
+                    if outcome.grants.added.is_empty()
+                        && outcome.grants.already.is_empty()
+                        && outcome.rules.added.is_empty()
+                        && outcome.rules.already.is_empty()
+                    {
+                        outln!("'{from}' has nothing to copy")?;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        PeerCommand::Promote {
+            peer,
+            grant,
+            attach,
+        } => {
+            grant_change(
+                ctx,
+                |c| Ok(grants::promote_direct_rules(c, &peer, &grant, &attach)?),
+                |outcome| {
+                    outln!(
+                        "promoted {} direct rule(s) from '{peer}' into grant '{}' ({})",
+                        outcome.rules.len(),
+                        outcome.grant,
+                        outcome.rules.join(", ")
+                    )?;
+                    outln!(
+                        "attached '{}' to {}",
+                        outcome.grant,
+                        quoted(&outcome.attached)
+                    )?;
+                    Ok(())
+                },
+            )?;
+        }
         PeerCommand::Show { name } => {
             let (config, learned) = ctx.load_for_generation()?;
             let model = model_for(&config, today(), &learned)?;
@@ -3024,6 +3194,7 @@ fn peer_command(ctx: &Ctx, command: PeerCommand) -> anyhow::Result<()> {
             };
             for p in peers {
                 let tier = model.tier_of(p);
+                let grant_names = parallax_core::tier::grant_names(&config, p);
                 // A Tailscale peer is a Headscale user: one address per node.
                 let (who, addr) = match p.transport {
                     TransportKind::WireGuard => (
@@ -3049,8 +3220,11 @@ fn peer_command(ctx: &Ctx, command: PeerCommand) -> anyhow::Result<()> {
                 outln!(
                     "{}  grants={}  transport={}{who}  address={}  active={}{}",
                     p.name,
-                    tier.map(|t| t.label().replace('+', ","))
-                        .unwrap_or_else(|| "-".into()),
+                    if grant_names.is_empty() {
+                        "-".to_string()
+                    } else {
+                        grant_names.join(",")
+                    },
                     p.transport,
                     addr.unwrap_or_else(|| "-".into()),
                     p.is_active(model.today()),
@@ -3058,7 +3232,18 @@ fn peer_command(ctx: &Ctx, command: PeerCommand) -> anyhow::Result<()> {
                         .map(|e| format!("  expires={e}"))
                         .unwrap_or_default()
                 )?;
-                for r in tier.map(|t| model.reaches(t)).unwrap_or_default() {
+                if !p.rules.is_empty() {
+                    let list = p
+                        .rules
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    outln!("    direct rules: {list}")?;
+                }
+                let access = parallax_core::gui::peer_access(&model, p);
+                let reaches = tier.map(|t| model.reaches(t)).unwrap_or_default();
+                for (r, entry) in reaches.iter().zip(access.reaches.iter()) {
                     let via = r
                         .client_net()
                         .map(|n| format!(" as {n}"))
@@ -3082,7 +3267,25 @@ fn peer_command(ctx: &Ctx, command: PeerCommand) -> anyhow::Result<()> {
                         ),
                         _ => String::new(),
                     };
-                    outln!("    reaches {}{ports}{via}{proxied}", r.label)?;
+                    let provenance = if entry.sources.is_empty() {
+                        String::new()
+                    } else {
+                        let tags: Vec<String> = entry
+                            .sources
+                            .iter()
+                            .map(|s| match s {
+                                parallax_core::gui::AccessSource::Direct => "direct".into(),
+                                parallax_core::gui::AccessSource::Grant { name } => {
+                                    format!("via {name}")
+                                }
+                                parallax_core::gui::AccessSource::Everyone { name } => {
+                                    format!("via everyone: {name}")
+                                }
+                            })
+                            .collect();
+                        format!("  [{}]", tags.join(", "))
+                    };
+                    outln!("    reaches {}{ports}{via}{proxied}{provenance}", r.label)?;
                 }
                 let public = tier.is_some_and(|t| t.has(&parallax_core::Rule::PublicDns));
                 match &p.wireguard {

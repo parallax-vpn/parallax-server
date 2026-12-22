@@ -552,6 +552,7 @@ fn every_device_of_a_headscale_user_gets_its_peers_grants() {
     cfg.peers.push(Peer {
         name: "grandma".into(),
         grants: vec!["family".into()],
+        rules: Vec::new(),
         log: None,
         log_dns: None,
         transport: TransportKind::Tailscale,
@@ -1319,4 +1320,122 @@ fn host_tailscale_input_exception_golden() {
         let fw = bundle.of_kind(ArtifactKind::Firewall).next().unwrap();
         check_golden(golden, &fw.contents);
     }
+}
+
+/// Direct peer rules (`Peer.rules`, ADR 0020) drive every generator end to end:
+/// firewall (proxy redirect + GUI INPUT rule), DNS tier (`public_dns` + service
+/// hostname), HTTPS proxy allowlist, and Headscale policy for a Tailscale peer
+/// with zero shared grants.
+#[test]
+fn direct_peer_rules_drive_firewall_dns_proxy_and_headscale_generators() {
+    use parallax_core::headscale::{Member, Tailnet};
+    use parallax_core::model::{Peer, Rule, TailscalePeer, TransportKind};
+    use std::net::Ipv4Addr;
+
+    let mut cfg = canonical_config();
+    cfg.services[0].hostnames = vec!["immich.mydomain.com".into()];
+    cfg.server.gui.listen = Ipv4Addr::new(192, 168, 1, 5);
+    // Replace sister-phone's shared grant with direct rules (proxied service,
+    // public_dns, gui) and add a Tailscale peer with the exact same direct rules.
+    cfg.peers[2].grants.clear();
+    cfg.peers[2].rules = vec![
+        Rule::Service {
+            name: "immich".into(),
+        },
+        Rule::PublicDns,
+        Rule::Gui,
+    ];
+    cfg.peers.push(Peer {
+        name: "grandma".into(),
+        grants: Vec::new(),
+        rules: cfg.peers[2].rules.clone(),
+        log: None,
+        log_dns: None,
+        transport: TransportKind::Tailscale,
+        enabled: true,
+        expires: None,
+        wireguard: None,
+        tailscale: Some(TailscalePeer {
+            user: "grandma".into(),
+        }),
+    });
+
+    let tailnet = Tailnet::from([(
+        1,
+        Member {
+            user_id: 1,
+            user: "grandma".into(),
+            address: Ipv4Addr::new(100, 64, 0, 10),
+            name: "grandma-phone".into(),
+            routes: Vec::new(),
+        },
+    )]);
+    let model = Model::resolve(&cfg, today())
+        .unwrap()
+        .with_tailnet(Some(tailnet));
+    let fs = fs_with_server_key();
+    let bundle = generate::generate_all(&model, &fs).unwrap();
+
+    // Firewall: both peers share one deduplicated direct tier with proxy redirect + GUI INPUT.
+    let fw = bundle.of_kind(ArtifactKind::Firewall).next().unwrap();
+    assert!(
+        fw.contents.contains("direct(sister-phone,grandma)"),
+        "{}",
+        fw.contents
+    );
+    assert!(
+        fw.contents.contains("web gui") && fw.contents.contains("https proxy"),
+        "{}",
+        fw.contents
+    );
+
+    // DNS: the direct tier gets `immich.mydomain.com` and `public = true`.
+    let dns_art = bundle.of_kind(ArtifactKind::DnsRoutes).next().unwrap();
+    assert!(
+        dns_art.contents.contains("direct(sister-phone,grandma)"),
+        "{}",
+        dns_art.contents
+    );
+    assert!(
+        dns_art.contents.contains("10.8.2.1/32") && dns_art.contents.contains("100.64.0.10/32"),
+        "{}",
+        dns_art.contents
+    );
+    assert!(
+        dns_art.contents.contains("immich.mydomain.com"),
+        "{}",
+        dns_art.contents
+    );
+
+    // Proxy: both WireGuard and Tailscale direct peers are allowed on immich.mydomain.com.
+    let proxy_art = bundle.of_kind(ArtifactKind::ProxyRoutes).next().unwrap();
+    assert!(
+        proxy_art.contents.contains("10.8.2.1/32") && proxy_art.contents.contains("100.64.0.10/32"),
+        "{}",
+        proxy_art.contents
+    );
+
+    // Headscale policy: grandma@ receives both the home LAN mapped route and the GUI /32.
+    let hs_art = bundle
+        .of_kind(ArtifactKind::HeadscalePolicy)
+        .next()
+        .unwrap();
+    assert!(
+        hs_art.contents.contains(r#""src": ["grandma@"]"#)
+            && hs_art.contents.contains("198.18.1.0/24")
+            && hs_art.contents.contains("198.18.1.5/32"),
+        "{}",
+        hs_art.contents
+    );
+
+    // WireGuard server config: direct-only peer says `(direct rules)` without fake grant names.
+    let wg_art = bundle
+        .of_kind(ArtifactKind::WireGuardServer)
+        .next()
+        .unwrap();
+    assert!(
+        wg_art.contents.contains("# sister-phone (direct rules)"),
+        "{}",
+        wg_art.contents
+    );
 }

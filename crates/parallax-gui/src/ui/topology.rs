@@ -1,5 +1,5 @@
 //! Access topology. Desktop (`>= md`): peers and targets in two columns with the
-//! grants as pills on the SVG bezier wires between them (direct grants have no pill:
+//! grants as pills on the SVG bezier wires between them (direct peer rules have no pill:
 //! their wires run straight from peer to target), plus a mobile
 //! tap-to-trace segmented view (`< md`) that requires no horizontal scrolling.
 
@@ -44,20 +44,20 @@ pub fn TopologyPanel(
     let max_rows = topology.peers.len().max(topology.targets.len()).max(1);
     let rows_height = (max_rows as i32) * STEP - ROW_GAP;
 
-    let connected = compute_connected(&topology, selected_node.as_deref());
+    let trace = compute_connected(&topology, selected_node.as_deref());
+    let connected = trace.as_ref().map(|(nodes, _)| nodes);
+    let traced_edges = trace.as_ref().map(|(_, edges)| edges);
 
     let peer_idx = |id: &str| topology.peers.iter().position(|p| p.id == id);
     let target_idx = |id: &str| topology.targets.iter().position(|t| t.id == id);
     let row_y = |i: usize| (i as i32) * STEP + HALF;
-    let is_direct = |id: &str| topology.grants.iter().any(|g| g.id == id && g.direct);
 
     // Each shared grant sits in the lane level with the middle of what it joins, pushed down so no two
-    // overlap. Direct grants get no pill: their wires run straight from peer to target.
+    // overlap. Direct peer rules run straight from peer to target in 1 hop.
     let mut hubs: Vec<(usize, i32)> = topology
         .grants
         .iter()
         .enumerate()
-        .filter(|(_, g)| !g.direct)
         .map(|(gi, g)| {
             let ys: Vec<i32> = topology
                 .edges
@@ -94,43 +94,33 @@ pub fn TopologyPanel(
     let lane_height = hubs.last().map(|(_, y)| y + HUB_H / 2).unwrap_or(0);
     let svg_height = rows_height.max(lane_height);
 
-    let lit_dim = |ids: &[&str]| {
-        let lit = connected
-            .as_ref()
-            .is_some_and(|s| ids.iter().all(|id| s.contains(*id)));
-        (lit, connected.is_some() && !lit)
+    let lit_dim = |edge_idx: usize| {
+        let lit = traced_edges.is_some_and(|edges| edges.contains(&edge_idx));
+        (lit, traced_edges.is_some() && !lit)
     };
     // (path, colour, lit, dim, dash pattern)
     let mut wires: Vec<(String, &'static str, bool, bool, &'static str)> = Vec::new();
-    for e in &topology.edges {
-        if is_direct(&e.to) {
-            // peer -> direct grant -> each of its targets, drawn as one wire per target
-            let Some(pi) = peer_idx(&e.from) else {
-                continue;
-            };
-            for e2 in topology.edges.iter().filter(|e2| e2.from == e.to) {
-                let Some(ti) = target_idx(&e2.to) else {
-                    continue;
-                };
-                let (y1, y2) = (row_y(pi), row_y(ti));
-                let (lit, dim) = lit_dim(&[&e.from, &e.to, &e2.to]);
-                let mid = LANE_W / 2;
-                wires.push((
-                    format!("M 0 {y1} C {mid} {y1}, {mid} {y2}, {LANE_W} {y2}"),
-                    if lit {
-                        wire_color(true)
-                    } else {
-                        "var(--px-wg)"
-                    },
-                    lit,
-                    dim,
-                    "1.5 4.5",
-                ));
-            }
+    for (ei, e) in topology.edges.iter().enumerate() {
+        if let (Some(pi), Some(ti)) = (peer_idx(&e.from), target_idx(&e.to)) {
+            // 1-hop direct wire from peer.rules straight to target
+            let (y1, y2) = (row_y(pi), row_y(ti));
+            let (lit, dim) = lit_dim(ei);
+            let mid = LANE_W / 2;
+            wires.push((
+                format!("M 0 {y1} C {mid} {y1}, {mid} {y2}, {LANE_W} {y2}"),
+                if lit {
+                    wire_color(true)
+                } else {
+                    "var(--px-wg)"
+                },
+                lit,
+                dim,
+                "1.5 4.5",
+            ));
         } else if let (Some(pi), Some(gy)) = (peer_idx(&e.from), hub_y(&e.to)) {
             let y1 = row_y(pi);
             let c = HUB_X0 / 2;
-            let (lit, dim) = lit_dim(&[&e.from, &e.to]);
+            let (lit, dim) = lit_dim(ei);
             let dash = if e.kind == "everyone" { "4 3" } else { "" };
             wires.push((
                 format!("M 0 {y1} C {c} {y1}, {c} {gy}, {HUB_X0} {gy}"),
@@ -142,7 +132,7 @@ pub fn TopologyPanel(
         } else if let (Some(gy), Some(ti)) = (hub_y(&e.from), target_idx(&e.to)) {
             let y2 = row_y(ti);
             let c = HUB_X1 + (LANE_W - HUB_X1) / 2;
-            let (lit, dim) = lit_dim(&[&e.from, &e.to]);
+            let (lit, dim) = lit_dim(ei);
             wires.push((
                 format!("M {HUB_X1} {gy} C {c} {gy}, {c} {y2}, {LANE_W} {y2}"),
                 wire_color(lit),
@@ -152,11 +142,11 @@ pub fn TopologyPanel(
             ));
         }
     }
-    let shared_count = topology.grants.iter().filter(|g| !g.direct).count();
+    let shared_count = topology.grants.len();
 
     let trace_summary = selected_node
         .as_deref()
-        .and_then(|sel| summarize_trace(&topology, sel, connected.as_ref()));
+        .and_then(|sel| summarize_trace(&topology, sel, connected, traced_edges));
 
     let stage = *mobile_stage.read();
     let traced_peers_count = connected
@@ -325,8 +315,6 @@ pub fn TopologyPanel(
                                         "border-px-crimson bg-px-crimson-soft"
                                     } else if is_linked {
                                         "border-px-crimson-ring bg-px-elevated"
-                                    } else if g.direct {
-                                        "border-dashed border-px-amber bg-px-surface hover:bg-px-hover"
                                     } else {
                                         "border-px-border bg-px-elevated hover:border-px-border-strong"
                                     };
@@ -347,8 +335,6 @@ pub fn TopologyPanel(
                                                         span { class: "px-tag", "GUI" }
                                                     } else if g.everyone {
                                                         span { class: "px-tag", "everyone" }
-                                                    } else if g.direct {
-                                                        span { class: "px-tag", "direct" }
                                                     } else {
                                                         span { class: "px-tag", "{g.attached_count} peer(s)" }
                                                     }
@@ -576,8 +562,15 @@ fn summarize_trace(
     topology: &TopologyDto,
     selected: &str,
     connected: Option<&HashSet<String>>,
+    traced_edges: Option<&HashSet<usize>>,
 ) -> Option<(String, String)> {
     let set = connected?;
+    let direct_edges = traced_edges.map_or(0, |edges| {
+        edges
+            .iter()
+            .filter(|&&i| topology.edges.get(i).is_some_and(|e| e.kind == "direct"))
+            .count()
+    });
     if let Some(p) = topology.peers.iter().find(|p| p.id == selected) {
         let grants = topology
             .grants
@@ -589,13 +582,16 @@ fn summarize_trace(
             .iter()
             .filter(|t| set.contains(&t.id))
             .count();
+        let via = match (grants, direct_edges) {
+            (g, d) if g > 0 && d > 0 => {
+                format!("{} + {d} direct", plural(g, "grant", "grants"))
+            }
+            (0, d) if d > 0 => format!("{d} direct"),
+            (g, _) => plural(g, "grant", "grants"),
+        };
         return Some((
             p.name.clone(),
-            format!(
-                "{} → {}",
-                plural(grants, "grant", "grants"),
-                plural(targets, "target", "targets")
-            ),
+            format!("{via} → {}", plural(targets, "target", "targets")),
         ));
     }
     if let Some(g) = topology.grants.iter().find(|g| g.id == selected) {
@@ -629,55 +625,71 @@ fn summarize_trace(
             .iter()
             .filter(|p| set.contains(&p.id))
             .count();
-        return Some((
-            t.name.clone(),
-            format!(
+        let summary = match (grants, direct_edges) {
+            (g, d) if g > 0 && d > 0 => format!(
+                "{} via {} + direct",
+                plural(peers, "peer", "peers"),
+                plural(g, "grant", "grants")
+            ),
+            (0, d) if d > 0 => format!("{} (direct)", plural(peers, "peer", "peers")),
+            (g, _) => format!(
                 "{} via {}",
                 plural(peers, "peer", "peers"),
-                plural(grants, "grant", "grants")
+                plural(g, "grant", "grants")
             ),
-        ));
+        };
+        return Some((t.name.clone(), summary));
     }
     None
 }
 
-fn compute_connected(topology: &TopologyDto, selected: Option<&str>) -> Option<HashSet<String>> {
+fn compute_connected(
+    topology: &TopologyDto,
+    selected: Option<&str>,
+) -> Option<(HashSet<String>, HashSet<usize>)> {
     let id = selected?;
-    let mut set = HashSet::new();
-    set.insert(id.to_string());
+    let mut nodes = HashSet::new();
+    let mut edges = HashSet::new();
+    nodes.insert(id.to_string());
     if id.starts_with("peer:") {
-        for e in &topology.edges {
+        for (i, e) in topology.edges.iter().enumerate() {
             if e.from == id {
-                set.insert(e.to.clone());
-                for e2 in &topology.edges {
+                nodes.insert(e.to.clone());
+                edges.insert(i);
+                for (j, e2) in topology.edges.iter().enumerate() {
                     if e2.from == e.to {
-                        set.insert(e2.to.clone());
+                        nodes.insert(e2.to.clone());
+                        edges.insert(j);
                     }
                 }
             }
         }
     } else if id.starts_with("grant:") {
-        for e in &topology.edges {
+        for (i, e) in topology.edges.iter().enumerate() {
             if e.to == id {
-                set.insert(e.from.clone());
+                nodes.insert(e.from.clone());
+                edges.insert(i);
             }
             if e.from == id {
-                set.insert(e.to.clone());
+                nodes.insert(e.to.clone());
+                edges.insert(i);
             }
         }
     } else if id.starts_with("target:") {
-        for e in &topology.edges {
+        for (i, e) in topology.edges.iter().enumerate() {
             if e.to == id {
-                set.insert(e.from.clone());
-                for e2 in &topology.edges {
+                nodes.insert(e.from.clone());
+                edges.insert(i);
+                for (j, e2) in topology.edges.iter().enumerate() {
                     if e2.to == e.from {
-                        set.insert(e2.from.clone());
+                        nodes.insert(e2.from.clone());
+                        edges.insert(j);
                     }
                 }
             }
         }
     }
-    Some(set)
+    Some((nodes, edges))
 }
 
 fn wire_color(lit: bool) -> &'static str {

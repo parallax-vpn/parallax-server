@@ -220,6 +220,177 @@ pub fn peer_remove(config: &mut Config, peer: &str, grants: &[String]) -> Result
     Ok(())
 }
 
+/// Outcome of [`copy_peer_access`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CopyAccessOutcome {
+    pub grants: Added,
+    pub rules: Added,
+}
+
+/// Outcome of [`promote_direct_rules`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromoteOutcome {
+    pub grant: String,
+    pub rules: Vec<String>,
+    pub attached: Vec<String>,
+}
+
+/// Add direct rules to a peer, after its existing direct rules. Equivalent
+/// host-port spellings (such as `80/tcp,81/tcp` and `80-81/tcp`) count as
+/// already present so duplicate spellings cannot coexist.
+pub fn peer_add_rules(config: &mut Config, peer: &str, rules: &[Rule]) -> Result<Added> {
+    let p = peer_mut(config, peer)?;
+    let mut out = Added::default();
+    for rule in rules {
+        let key = crate::tier::canonical_rule(rule);
+        let new = !p
+            .rules
+            .iter()
+            .any(|r| crate::tier::canonical_rule(r) == key);
+        if new {
+            p.rules.push(rule.clone());
+        }
+        out.note(rule.to_string(), new);
+    }
+    Ok(out)
+}
+
+/// Remove direct rules from a peer. Every one must be present on `peer.rules`,
+/// written as it holds it; if one is missing, nothing is removed.
+pub fn peer_remove_rules(config: &mut Config, peer: &str, rules: &[Rule]) -> Result<()> {
+    let p = peer_mut(config, peer)?;
+    let missing: Vec<String> = rules
+        .iter()
+        .filter(|r| !p.rules.contains(r))
+        .map(ToString::to_string)
+        .collect();
+    if !missing.is_empty() {
+        let has = if p.rules.is_empty() {
+            "it has no direct rules".to_string()
+        } else {
+            format!(
+                "its direct rules: {}",
+                list(p.rules.iter().map(ToString::to_string))
+            )
+        };
+        return Err(Error::Refused(format!(
+            "peer '{peer}' has no direct rule {}; nothing removed ({has})",
+            list(missing.into_iter())
+        )));
+    }
+    p.rules.retain(|r| !rules.contains(r));
+    Ok(())
+}
+
+/// Replace a peer's direct rules with `rules` (deduplicated by canonical rule,
+/// preserving order).
+pub fn peer_set_rules(config: &mut Config, peer: &str, rules: &[Rule]) -> Result<()> {
+    let mut list: Vec<Rule> = Vec::new();
+    for r in rules {
+        let key = crate::tier::canonical_rule(r);
+        if !list
+            .iter()
+            .any(|existing| crate::tier::canonical_rule(existing) == key)
+        {
+            list.push(r.clone());
+        }
+    }
+    peer_mut(config, peer)?.rules = list;
+    Ok(())
+}
+
+/// Copy `from_peer`'s shared grants and/or direct rules onto `to_peer` as an
+/// independent additive copy (never revokes existing access on `to_peer`).
+pub fn copy_peer_access(
+    config: &mut Config,
+    from_peer: &str,
+    to_peer: &str,
+    copy_grants: bool,
+    copy_rules: bool,
+) -> Result<CopyAccessOutcome> {
+    if !copy_grants && !copy_rules {
+        return Err(Error::Refused(
+            "nothing to copy: enable copying grants, direct rules, or both".into(),
+        ));
+    }
+    if from_peer == to_peer {
+        return Err(Error::Refused(format!(
+            "cannot copy access from peer '{from_peer}' onto itself"
+        )));
+    }
+    let src = config.peer(from_peer).ok_or_else(|| Error::NotFound {
+        kind: "peer",
+        name: from_peer.to_string(),
+    })?;
+    let src_grants = src.grants.clone();
+    let src_rules = src.rules.clone();
+    if config.peer(to_peer).is_none() {
+        return Err(Error::NotFound {
+            kind: "peer",
+            name: to_peer.to_string(),
+        });
+    }
+    let grants = if copy_grants && !src_grants.is_empty() {
+        peer_add(config, to_peer, &src_grants)?
+    } else {
+        Added::default()
+    };
+    let rules = if copy_rules && !src_rules.is_empty() {
+        peer_add_rules(config, to_peer, &src_rules)?
+    } else {
+        Added::default()
+    };
+    Ok(CopyAccessOutcome { grants, rules })
+}
+
+/// Promote `peer`'s direct rules into a new named shared grant `grant_name`,
+/// clear `peer.rules`, and attach `grant_name` to `peer` plus every peer in
+/// `also_attach`.
+pub fn promote_direct_rules(
+    config: &mut Config,
+    peer: &str,
+    grant_name: &str,
+    also_attach: &[String],
+) -> Result<PromoteOutcome> {
+    let source = config.peer(peer).ok_or_else(|| Error::NotFound {
+        kind: "peer",
+        name: peer.to_string(),
+    })?;
+    if source.rules.is_empty() {
+        return Err(Error::Refused(format!(
+            "peer '{peer}' has no direct rules to promote"
+        )));
+    }
+    if config.grant(grant_name).is_some() {
+        return Err(Error::Refused(format!(
+            "grant '{grant_name}' already exists"
+        )));
+    }
+    known_peers(config, also_attach)?;
+
+    let rules = source.rules.clone();
+    create(config, grant_name, false, &rules)?;
+    let created_rules: Vec<String> = config
+        .grant(grant_name)
+        .map(|g| g.rules.iter().map(ToString::to_string).collect())
+        .unwrap_or_default();
+
+    peer_mut(config, peer)?.rules.clear();
+    let mut targets = Vec::with_capacity(1 + also_attach.len());
+    targets.push(peer.to_string());
+    for extra in also_attach {
+        if !targets.contains(extra) {
+            targets.push(extra.clone());
+        }
+    }
+    attach(config, grant_name, &targets)?;
+    Ok(PromoteOutcome {
+        grant: grant_name.to_string(),
+        rules: created_rules,
+        attached: targets,
+    })
+}
+
 /// The peers a grant is attached to, in configuration order. For a grant
 /// for everyone, those keep it when it's switched off.
 pub fn attached<'a>(config: &'a Config, grant: &str) -> Result<Vec<&'a Peer>> {
@@ -494,5 +665,131 @@ mod tests {
         rename(&mut cfg, "family", "photos").unwrap();
         remove(&mut cfg, "photos").unwrap();
         assert_eq!(address(&cfg), before);
+    }
+
+    #[test]
+    fn peer_direct_rules_add_remove_and_set() {
+        let mut cfg = canonical_config();
+        let added = peer_add_rules(
+            &mut cfg,
+            "sister-phone",
+            &[
+                rule("host:192.168.1.9:445/tcp"),
+                rule("public_dns"),
+                rule("public_dns"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(added.added, ["host:192.168.1.9:445/tcp", "public_dns"]);
+        assert!(added.already.is_empty());
+
+        let again = peer_add_rules(&mut cfg, "sister-phone", &[rule("public_dns")]).unwrap();
+        assert!(again.added.is_empty());
+        assert_eq!(again.already, ["public_dns"]);
+
+        let before = cfg.clone();
+        let err = peer_remove_rules(
+            &mut cfg,
+            "sister-phone",
+            &[rule("public_dns"), rule("internet")],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("peer 'sister-phone' has no direct rule internet; nothing removed"),
+            "{err}"
+        );
+        assert_eq!(cfg, before);
+
+        peer_remove_rules(&mut cfg, "sister-phone", &[rule("public_dns")]).unwrap();
+        assert_eq!(
+            cfg.peer("sister-phone").unwrap().rules,
+            [rule("host:192.168.1.9:445/tcp")]
+        );
+
+        peer_set_rules(
+            &mut cfg,
+            "sister-phone",
+            &[rule("gui"), rule("public_dns"), rule("gui")],
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.peer("sister-phone").unwrap().rules,
+            [rule("gui"), rule("public_dns")]
+        );
+
+        peer_set_rules(&mut cfg, "sister-phone", &[]).unwrap();
+        assert!(cfg.peer("sister-phone").unwrap().rules.is_empty());
+
+        // Equivalent port spellings deduplicate on add and set.
+        let added = peer_add_rules(
+            &mut cfg,
+            "sister-phone",
+            &[
+                rule("host:192.168.1.9:80/tcp,81/tcp"),
+                rule("host:192.168.1.9:80-81/tcp"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(added.added, ["host:192.168.1.9:80/tcp,81/tcp"]);
+        assert_eq!(added.already, ["host:192.168.1.9:80-81/tcp"]);
+        assert_eq!(cfg.peer("sister-phone").unwrap().rules.len(), 1);
+    }
+
+    #[test]
+    fn copy_peer_access_and_promote_direct_rules() {
+        let mut cfg = canonical_config();
+        peer_add_rules(
+            &mut cfg,
+            "sister-phone",
+            &[rule("host:192.168.1.9:445/tcp"), rule("public_dns")],
+        )
+        .unwrap();
+
+        // Copy rules only onto laptop (keeps laptop's `personal` grant).
+        let copied = copy_peer_access(&mut cfg, "sister-phone", "laptop", false, true).unwrap();
+        assert!(copied.grants.added.is_empty());
+        assert_eq!(
+            copied.rules.added,
+            ["host:192.168.1.9:445/tcp", "public_dns"]
+        );
+        assert_eq!(grants_of(&cfg, "laptop"), ["personal"]);
+        assert_eq!(
+            cfg.peer("laptop").unwrap().rules,
+            [rule("host:192.168.1.9:445/tcp"), rule("public_dns")]
+        );
+
+        // Copy both grants and rules onto router.
+        let copied = copy_peer_access(&mut cfg, "sister-phone", "router", true, true).unwrap();
+        assert_eq!(copied.grants.added, ["family"]);
+        assert_eq!(
+            copied.rules.added,
+            ["host:192.168.1.9:445/tcp", "public_dns"]
+        );
+
+        // Self-copy and no-op flags are refused.
+        assert!(copy_peer_access(&mut cfg, "laptop", "laptop", true, true).is_err());
+        assert!(copy_peer_access(&mut cfg, "laptop", "router", false, false).is_err());
+
+        // Promote sister-phone's direct rules into a shared grant and attach to laptop.
+        let outcome =
+            promote_direct_rules(&mut cfg, "sister-phone", "nas-smb", &strings(&["laptop"]))
+                .unwrap();
+        assert_eq!(outcome.grant, "nas-smb");
+        assert_eq!(outcome.rules, ["host:192.168.1.9:445/tcp", "public_dns"]);
+        assert_eq!(outcome.attached, ["sister-phone", "laptop"]);
+        assert!(cfg.peer("sister-phone").unwrap().rules.is_empty());
+        assert!(grants_of(&cfg, "sister-phone").contains(&"nas-smb".to_string()));
+        assert!(grants_of(&cfg, "laptop").contains(&"nas-smb".to_string()));
+        assert_eq!(
+            cfg.grant("nas-smb").unwrap().rules,
+            [rule("host:192.168.1.9:445/tcp"), rule("public_dns")]
+        );
+
+        // Promoting a peer with no direct rules or colliding grant name is refused.
+        let err = promote_direct_rules(&mut cfg, "sister-phone", "other", &[]).unwrap_err();
+        assert!(err.to_string().contains("no direct rules"), "{err}");
+        let err = promote_direct_rules(&mut cfg, "router", "nas-smb", &[]).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
     }
 }

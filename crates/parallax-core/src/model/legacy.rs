@@ -100,6 +100,8 @@ struct PeerToml {
     name: String,
     template: Option<String>,
     grants: Option<Vec<String>>,
+    #[serde(default)]
+    rules: Vec<Rule>,
     log: Option<super::LogLevel>,
     log_dns: Option<bool>,
     transport: TransportKind,
@@ -179,6 +181,7 @@ impl TryFrom<ConfigToml> for Config {
             peers.push(Peer {
                 name: p.name,
                 grants,
+                rules: p.rules,
                 log: p.log,
                 log_dns: p.log_dns,
                 transport: p.transport,

@@ -19,6 +19,7 @@ pub mod backup;
 mod config;
 mod error;
 pub mod gui_auth;
+pub mod gui_workspace;
 pub mod logs;
 mod state;
 mod tempdir;
@@ -43,6 +44,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0009_tailscale_users.sql"),
     include_str!("../migrations/0010_gui.sql"),
     include_str!("../migrations/0011_gui_sessions_and_icons.sql"),
+    include_str!("../migrations/0012_peer_rules_and_workspace.sql"),
 ];
 
 /// Tables holding what the daemon learned on this machine, not

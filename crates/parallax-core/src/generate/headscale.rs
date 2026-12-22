@@ -319,6 +319,7 @@ mod tests {
         Peer {
             name: name.into(),
             grants: grants.iter().map(|g| g.to_string()).collect(),
+            rules: Vec::new(),
             log: None,
             log_dns: None,
             transport: TransportKind::Tailscale,

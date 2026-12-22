@@ -14,10 +14,11 @@ from any network.
   or friend's network. Parallax NETMAPs each LAN to a virtual prefix in
   `198.18.0.0/15` (`192.168.1.5` ⇄ `198.18.1.5`) and rewrites DNS answers
   from the same mapping, so raw IPs and home hostnames both work off-site.
-- Access is **named grants**: bundles of rules for networks, services, hosts
-  and ports (by IP or DNS name), internet access, and public DNS. Each peer
-  holds one or more grants and reaches their union. Grants apply to both
-  transports, and `everyone` grants apply to all peers.
+- Access is **named grants** (bundles of rules for networks, services, hosts
+  and ports by IP or DNS name, internet access, public DNS, and the GUI) plus
+  optional **direct per-peer rules** for one-off access. Each peer reaches the
+  union of its grants, direct rules, and `everyone` grants across both
+  transports.
 - The gateway's nftables firewall enforces grants per source address on every
   outbound tunnel packet, regardless of what the client puts in `AllowedIPs`.
   Changing a peer's grants needs no new client config, and revoking access

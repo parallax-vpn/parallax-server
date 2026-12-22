@@ -12,11 +12,57 @@
 
 use std::fmt::Write as _;
 
+use ipnet::Ipv4Net;
+
 use super::{Artifact, ArtifactKind};
+use crate::model::{Grant, Peer, TransportKind};
 use crate::tier::Tier;
-use crate::transport::{self, Transport};
+use crate::transport::{self, TailscaleTransport, Transport};
 use crate::validate::Model;
 use crate::Result;
+
+fn peer_addresses(model: &Model<'_>, peers: &[&Peer], kind: TransportKind) -> Vec<Ipv4Net> {
+    let today = model.today();
+    match kind {
+        TransportKind::WireGuard => peers
+            .iter()
+            .copied()
+            .filter(|p| p.transport == TransportKind::WireGuard && p.is_active(today))
+            .filter_map(|p| p.wireguard.as_ref().and_then(|w| w.address))
+            .map(Ipv4Net::from)
+            .collect(),
+        TransportKind::Tailscale => {
+            let mut members: Vec<Ipv4Net> = peers
+                .iter()
+                .copied()
+                .filter(|p| p.transport == TransportKind::Tailscale && p.is_active(today))
+                .flat_map(|p| TailscaleTransport::addresses(model, p))
+                .map(Ipv4Net::from)
+                .collect();
+            members.sort();
+            members.dedup();
+            members
+        }
+    }
+}
+
+fn write_members(s: &mut String, label: &str, kind: TransportKind, members: &[Ipv4Net]) {
+    if members.is_empty() {
+        let _ = writeln!(s, "# {label}: no {kind} members known yet");
+        return;
+    }
+    for m in members {
+        let _ = writeln!(
+            s,
+            "allow {};  # {label} via {kind}",
+            if m.prefix_len() == 32 {
+                m.addr().to_string()
+            } else {
+                m.to_string()
+            }
+        );
+    }
+}
 
 fn allow_lines(
     s: &mut String,
@@ -24,25 +70,32 @@ fn allow_lines(
     tier: &Tier<'_>,
     transports: &[Box<dyn Transport>],
 ) {
+    let label = tier.label();
     for tr in transports {
         let members = tr.tier_members(model, tier);
-        if members.is_empty() {
-            let _ = writeln!(s, "# {}: no {} members known yet", tier.label(), tr.kind());
-            continue;
-        }
-        for m in members {
-            let _ = writeln!(
-                s,
-                "allow {};  # {} via {}",
-                if m.prefix_len() == 32 {
-                    m.addr().to_string()
-                } else {
-                    m.to_string()
-                },
-                tier.label(),
-                tr.kind()
-            );
-        }
+        write_members(s, &label, tr.kind(), &members);
+    }
+}
+
+fn grant_allow_lines(
+    s: &mut String,
+    model: &Model<'_>,
+    grant: &Grant,
+    tier: &Tier<'_>,
+    transports: &[Box<dyn Transport>],
+) {
+    // Only peers in this tier that actually hold `grant` (a rule-deduplicated
+    // tier may also contain peers whose matching access came from direct rules).
+    let holders: Vec<&Peer> = tier
+        .peers
+        .iter()
+        .copied()
+        .filter(|p| grant.everyone || p.grants.contains(&grant.name))
+        .collect();
+    let label = tier.label();
+    for tr in transports {
+        let members = peer_addresses(model, &holders, tr.kind());
+        write_members(s, &label, tr.kind(), &members);
     }
 }
 
@@ -62,13 +115,17 @@ pub fn render(model: &Model<'_>) -> Result<Vec<Artifact>> {
         let tiers: Vec<&Tier<'_>> = model
             .tiers()
             .iter()
-            .filter(|t| t.grants.iter().any(|h| h.name == g.name))
+            .filter(|t| {
+                t.peers
+                    .iter()
+                    .any(|p| g.everyone || p.grants.contains(&g.name))
+            })
             .collect();
         if tiers.is_empty() {
             s.push_str("# No peer has this grant.\n");
         }
         for t in tiers {
-            allow_lines(&mut s, model, t, &transports);
+            grant_allow_lines(&mut s, model, g, t, &transports);
         }
         out.push(Artifact::public(
             ArtifactKind::NginxSnippet,
@@ -112,4 +169,70 @@ pub fn render(model: &Model<'_>) -> Result<Vec<Artifact>> {
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Rule;
+    use crate::testing::{canonical_config, keypair, today};
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn per_grant_snippet_excludes_direct_rule_peers_in_shared_tier() {
+        let mut cfg = canonical_config();
+        cfg.services[0].nginx_vhost = true;
+        // Give sister-phone a direct rule too, and give dad-phone the exact same
+        // combined rules purely as direct rules (without grant `family`), so both
+        // peers collapse into one rule-deduplicated Tier.
+        let extra = Rule::PublicDns;
+        cfg.peers[2].rules.push(extra.clone());
+        let mut direct_peer = cfg.peers[2].clone();
+        direct_peer.name = "dad-phone".into();
+        direct_peer.grants.clear();
+        direct_peer.rules = vec![
+            Rule::Service {
+                name: "immich".into(),
+            },
+            extra,
+        ];
+        let wg = direct_peer.wireguard.as_mut().unwrap();
+        wg.public_key = keypair(42).public;
+        wg.private_key = None;
+        wg.address = Some(Ipv4Addr::new(10, 8, 2, 2));
+        cfg.peers.push(direct_peer);
+
+        let model = Model::resolve(&cfg, today()).unwrap();
+        let artifacts = render(&model).unwrap();
+
+        let family = artifacts
+            .iter()
+            .find(|a| a.path.ends_with("parallax-family.conf"))
+            .unwrap();
+        assert!(
+            family.contents.contains("allow 10.8.2.1;"),
+            "{}",
+            family.contents
+        );
+        assert!(
+            !family.contents.contains("allow 10.8.2.2;"),
+            "direct-only peer without grant 'family' must not appear in parallax-family.conf:\n{}",
+            family.contents
+        );
+
+        let immich = artifacts
+            .iter()
+            .find(|a| a.path.ends_with("parallax-service-immich.conf"))
+            .unwrap();
+        assert!(
+            immich.contents.contains("allow 10.8.2.1;"),
+            "{}",
+            immich.contents
+        );
+        assert!(
+            immich.contents.contains("allow 10.8.2.2;"),
+            "direct-only peer reaching service 'immich' must appear in parallax-service-immich.conf:\n{}",
+            immich.contents
+        );
+    }
 }

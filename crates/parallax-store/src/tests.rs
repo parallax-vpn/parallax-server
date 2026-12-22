@@ -141,6 +141,16 @@ pub(crate) fn everything_config() -> Config {
     c.peers.push(Peer {
         name: "tv".into(),
         grants: vec!["family".into()],
+        rules: vec![
+            Rule::Host {
+                host: Ipv4Addr::new(192, 168, 1, 9).into(),
+                ports: vec![PortSpec::one(Proto::Tcp, 445)],
+            },
+            Rule::Service {
+                name: "photos".into(),
+            },
+            Rule::Gui,
+        ],
         log: Some(LogLevel::Off),
         log_dns: Some(true),
         transport: TransportKind::Tailscale,
@@ -152,6 +162,11 @@ pub(crate) fn everything_config() -> Config {
     c.peers.push(Peer {
         name: "tablet".into(),
         grants: Vec::new(),
+        rules: vec![
+            Rule::Network { name: "lab".into() },
+            Rule::PublicDns,
+            Rule::Internet,
+        ],
         log: None,
         log_dns: None,
         transport: TransportKind::Tailscale,
@@ -241,6 +256,10 @@ async fn saving_keeps_ids_and_follows_renames_and_removals() {
     config.grants[0]
         .rules
         .retain(|r| !matches!(r, Rule::Network { .. } | Rule::Service { .. }));
+    for p in &mut config.peers {
+        p.rules
+            .retain(|r| !matches!(r, Rule::Network { .. } | Rule::Service { .. }));
+    }
     config.peers[0].wireguard.as_mut().unwrap().visible_networks = None;
     config.grants.retain(|g| g.name != "public");
     config.networks.retain(|n| n.name != "lab");
@@ -777,6 +796,7 @@ async fn templates_become_grants_with_the_same_access() {
     expected.peers.push(Peer {
         name: "tv".into(),
         grants: vec!["personal".into()],
+        rules: Vec::new(),
         log: None,
         log_dns: None,
         transport: TransportKind::Tailscale,
@@ -821,4 +841,86 @@ async fn templates_become_grants_with_the_same_access() {
     // And it saves back in the new shape.
     store.save(&loaded).await.unwrap();
     assert_eq!(store.load().await.unwrap(), loaded);
+}
+
+#[tokio::test]
+async fn schema_11_upgrades_to_12_and_preserves_peers_and_icons() {
+    let dir = TempDir::new();
+    let db = dir.db();
+    let cfg = canonical_config();
+    crate::create_file(&db).unwrap();
+    let s11 = Store::open_inner(&db, &crate::MIGRATIONS[..11], true)
+        .await
+        .unwrap();
+    assert_eq!(s11.schema_version().await.unwrap(), 11);
+    s11.save_server(&cfg.server).await.unwrap();
+    let nets = s11.save_networks(&cfg.networks).await.unwrap();
+    let svcs = s11.save_services(&cfg.services).await.unwrap();
+    let grants = s11.save_grants(&cfg.grants, &nets, &svcs).await.unwrap();
+    for (pos, p) in (0_i64..).zip(&cfg.peers) {
+        let wg = p.wireguard.as_ref().unwrap();
+        let pid = s11
+            .rows(
+                "INSERT INTO peers
+                    (name, position, transport, enabled, expires,
+                     wireguard_public_key, wireguard_address, wireguard_private_key,
+                     wireguard_preshared_key, wireguard_dns, wireguard_allowed_ips,
+                     wireguard_mtu, wireguard_persistent_keepalive,
+                     wireguard_visible_networks_limited, tailscale, tailscale_user)
+                 VALUES (?1, ?2, 'wireguard', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, NULL)
+                 RETURNING id",
+                vec![
+                    p.name.clone().into(),
+                    pos.into(),
+                    p.enabled.into(),
+                    p.expires.map(|d| d.to_string()).into(),
+                    wg.public_key.to_base64().into(),
+                    wg.address.map(|a| a.to_string()).into(),
+                    wg.private_key.as_ref().map(|k| k.expose_base64()).into(),
+                    wg.preshared_key.as_ref().map(|k| k.expose_base64()).into(),
+                    wg.dns.as_str().into(),
+                    wg.allowed_ips.as_str().into(),
+                    wg.mtu.into(),
+                    wg.persistent_keepalive.into(),
+                ],
+            )
+            .await
+            .unwrap()[0]
+            .get::<i64>(0)
+            .unwrap();
+        for (gpos, g) in (0_i64..).zip(&p.grants) {
+            s11.exec(
+                "INSERT INTO peer_grants (peer_id, position, grant_id) VALUES (?1, ?2, ?3)",
+                vec![pid.into(), gpos.into(), grants[g].into()],
+            )
+            .await
+            .unwrap();
+        }
+    }
+    assert!(s11
+        .gui_auth()
+        .set_peer_icon("laptop", Some("desktop"))
+        .await
+        .unwrap());
+    drop(s11);
+
+    // Reopen with the full MIGRATIONS list: migrates 11 -> 12 cleanly.
+    let mut upgraded = Store::open(&db).await.unwrap();
+    assert_eq!(upgraded.schema_version().await.unwrap(), LATEST);
+    let mut loaded = upgraded.load().await.unwrap();
+    assert_eq!(loaded, cfg);
+    assert_eq!(
+        upgraded.gui_auth().peer_icons().await.unwrap(),
+        vec![("laptop".to_string(), "desktop".to_string())]
+    );
+
+    // New schema-12 features work immediately on the upgraded database.
+    loaded.peers[2].rules.push(Rule::PublicDns);
+    upgraded.save(&loaded).await.unwrap();
+    assert_eq!(upgraded.load().await.unwrap(), loaded);
+    assert!(upgraded
+        .gui_workspace()
+        .set_peer_meta("laptop", Some("sky"), &["work".into()])
+        .await
+        .unwrap());
 }

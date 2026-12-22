@@ -13,6 +13,25 @@ use turso::{Row, Value};
 
 use crate::{Error, Result, Store};
 
+#[derive(Clone, Copy)]
+struct RuleTables {
+    rules: &'static str,
+    ports: &'static str,
+    owner_col: &'static str,
+}
+
+const GRANT_RULE_TABLES: RuleTables = RuleTables {
+    rules: "grant_rules",
+    ports: "grant_rule_ports",
+    owner_col: "grant_id",
+};
+
+const PEER_RULE_TABLES: RuleTables = RuleTables {
+    rules: "peer_rules",
+    ports: "peer_rule_ports",
+    owner_col: "peer_id",
+};
+
 impl Store {
     /// The whole configuration. Fails with [`Error::Empty`] before the first import.
     pub async fn load(&mut self) -> Result<Config> {
@@ -119,6 +138,8 @@ impl Store {
         for table in [
             "grant_rule_ports",
             "grant_rules",
+            "peer_rule_ports",
+            "peer_rules",
             "peer_grants",
             "peer_visible_networks",
         ] {
@@ -132,7 +153,8 @@ impl Store {
         let grants = self
             .save_grants(&config.grants, &networks, &services)
             .await?;
-        self.save_peers(&config.peers, &grants, &networks).await?;
+        self.save_peers(&config.peers, &grants, &networks, &services)
+            .await?;
 
         // Removals last, children first: by now nothing kept points at them.
         self.delete_missing("peers", config.peers.iter().map(|p| &p.name))
@@ -254,7 +276,7 @@ impl Store {
         }))
     }
 
-    async fn save_server(&self, s: &ServerConfig) -> Result<()> {
+    pub(crate) async fn save_server(&self, s: &ServerConfig) -> Result<()> {
         let w = &s.wireguard;
         let h = &s.headscale;
         let b = &s.backup;
@@ -394,7 +416,10 @@ impl Store {
         Ok(out)
     }
 
-    async fn save_networks(&self, networks: &[Network]) -> Result<BTreeMap<String, i64>> {
+    pub(crate) async fn save_networks(
+        &self,
+        networks: &[Network],
+    ) -> Result<BTreeMap<String, i64>> {
         let mut ids = BTreeMap::new();
         for (position, n) in (0_i64..).zip(networks) {
             let id = self
@@ -469,7 +494,10 @@ impl Store {
         Ok(out)
     }
 
-    async fn save_services(&self, services: &[Service]) -> Result<BTreeMap<String, i64>> {
+    pub(crate) async fn save_services(
+        &self,
+        services: &[Service],
+    ) -> Result<BTreeMap<String, i64>> {
         let mut ids = BTreeMap::new();
         for (position, s) in (0_i64..).zip(services) {
             let id = self
@@ -525,14 +553,30 @@ impl Store {
     }
 
     async fn load_rules(&self, grant_id: i64, at: &str) -> Result<Vec<Rule>> {
+        self.load_rule_rows(GRANT_RULE_TABLES, grant_id, at).await
+    }
+
+    async fn load_peer_rules(&self, peer_id: i64, at: &str) -> Result<Vec<Rule>> {
+        self.load_rule_rows(PEER_RULE_TABLES, peer_id, at).await
+    }
+
+    async fn load_rule_rows(
+        &self,
+        tables: RuleTables,
+        owner_id: i64,
+        at: &str,
+    ) -> Result<Vec<Rule>> {
         let rows = self
             .rows(
-                "SELECT g.kind, n.name, s.name, g.host, g.position
-                 FROM grant_rules g
-                 LEFT JOIN networks n ON n.id = g.network_id
-                 LEFT JOIN services s ON s.id = g.service_id
-                 WHERE g.grant_id = ?1 ORDER BY g.position",
-                vec![grant_id.into()],
+                &format!(
+                    "SELECT r.kind, n.name, s.name, r.host, r.position
+                     FROM {} r
+                     LEFT JOIN networks n ON n.id = r.network_id
+                     LEFT JOIN services s ON s.id = r.service_id
+                     WHERE r.{} = ?1 ORDER BY r.position",
+                    tables.rules, tables.owner_col
+                ),
+                vec![owner_id.into()],
             )
             .await?;
         let mut rules = Vec::new();
@@ -558,9 +602,12 @@ impl Store {
                     )?,
                     ports: self
                         .rows(
-                            "SELECT ports FROM grant_rule_ports
-                             WHERE grant_id = ?1 AND rule_position = ?2 ORDER BY position",
-                            vec![grant_id.into(), r.get::<i64>(4)?.into()],
+                            &format!(
+                                "SELECT ports FROM {}
+                                 WHERE {} = ?1 AND rule_position = ?2 ORDER BY position",
+                                tables.ports, tables.owner_col
+                            ),
+                            vec![owner_id.into(), r.get::<i64>(4)?.into()],
                         )
                         .await?
                         .iter()
@@ -573,7 +620,74 @@ impl Store {
         Ok(rules)
     }
 
-    async fn save_grants(
+    async fn save_rule_rows(
+        &self,
+        tables: RuleTables,
+        owner_id: i64,
+        at: &str,
+        rules: &[Rule],
+        networks: &BTreeMap<String, i64>,
+        services: &BTreeMap<String, i64>,
+    ) -> Result<()> {
+        let insert_rule = format!(
+            "INSERT INTO {}
+                ({}, position, kind, network_id, service_id, host)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            tables.rules, tables.owner_col
+        );
+        let insert_port = format!(
+            "INSERT INTO {}
+                ({}, rule_position, position, ports)
+             VALUES (?1, ?2, ?3, ?4)",
+            tables.ports, tables.owner_col
+        );
+        for (position, rule) in (0_i64..).zip(rules) {
+            let null = || Value::Null;
+            let (kind, network, service, host) = match rule {
+                Rule::AllNetworks => ("all_networks", null(), null(), null()),
+                Rule::Internet => ("internet", null(), null(), null()),
+                Rule::PublicDns => ("public_dns", null(), null(), null()),
+                Rule::Gui => ("gui", null(), null(), null()),
+                Rule::Network { name } => (
+                    "network",
+                    lookup(networks, at, "rule refers to unknown network", name)?.into(),
+                    null(),
+                    null(),
+                ),
+                Rule::Service { name } => (
+                    "service",
+                    null(),
+                    lookup(services, at, "rule refers to unknown service", name)?.into(),
+                    null(),
+                ),
+                Rule::Host { host, .. } => ("host", null(), null(), text(host)),
+            };
+            self.exec(
+                &insert_rule,
+                vec![
+                    owner_id.into(),
+                    position.into(),
+                    kind.into(),
+                    network,
+                    service,
+                    host,
+                ],
+            )
+            .await?;
+            if let Rule::Host { ports, .. } = rule {
+                for (n, p) in (0_i64..).zip(ports) {
+                    self.exec(
+                        &insert_port,
+                        vec![owner_id.into(), position.into(), n.into(), text(p)],
+                    )
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn save_grants(
         &self,
         grants: &[Grant],
         networks: &BTreeMap<String, i64>,
@@ -595,53 +709,8 @@ impl Store {
                     ],
                 )
                 .await?;
-            for (position, rule) in (0_i64..).zip(&g.rules) {
-                let null = || Value::Null;
-                let (kind, network, service, host) = match rule {
-                    Rule::AllNetworks => ("all_networks", null(), null(), null()),
-                    Rule::Internet => ("internet", null(), null(), null()),
-                    Rule::PublicDns => ("public_dns", null(), null(), null()),
-                    Rule::Gui => ("gui", null(), null(), null()),
-                    Rule::Network { name } => (
-                        "network",
-                        lookup(networks, &at, "rule refers to unknown network", name)?.into(),
-                        null(),
-                        null(),
-                    ),
-                    Rule::Service { name } => (
-                        "service",
-                        null(),
-                        lookup(services, &at, "rule refers to unknown service", name)?.into(),
-                        null(),
-                    ),
-                    Rule::Host { host, .. } => ("host", null(), null(), text(host)),
-                };
-                self.exec(
-                    "INSERT INTO grant_rules
-                        (grant_id, position, kind, network_id, service_id, host)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    vec![
-                        id.into(),
-                        position.into(),
-                        kind.into(),
-                        network,
-                        service,
-                        host,
-                    ],
-                )
+            self.save_rule_rows(GRANT_RULE_TABLES, id, &at, &g.rules, networks, services)
                 .await?;
-                if let Rule::Host { ports, .. } = rule {
-                    for (n, p) in (0_i64..).zip(ports) {
-                        self.exec(
-                            "INSERT INTO grant_rule_ports
-                                (grant_id, rule_position, position, ports)
-                             VALUES (?1, ?2, ?3, ?4)",
-                            vec![id.into(), position.into(), n.into(), text(p)],
-                        )
-                        .await?;
-                    }
-                }
-            }
             ids.insert(g.name.clone(), id);
         }
         Ok(ids)
@@ -729,6 +798,7 @@ impl Store {
                         id,
                     )
                     .await?,
+                rules: self.load_peer_rules(id, &at).await?,
                 log: variant_opt(&at, "log", r.get(16)?)?,
                 log_dns: r.get(17)?,
                 transport: variant(&at, "transport", &r.get::<String>(2)?)?,
@@ -747,6 +817,7 @@ impl Store {
         peers: &[Peer],
         grants: &BTreeMap<String, i64>,
         networks: &BTreeMap<String, i64>,
+        services: &BTreeMap<String, i64>,
     ) -> Result<()> {
         for (position, p) in (0_i64..).zip(peers) {
             let at = format!("peer '{}'", p.name);
@@ -814,6 +885,8 @@ impl Store {
                 )
                 .await?;
             }
+            self.save_rule_rows(PEER_RULE_TABLES, id, &at, &p.rules, networks, services)
+                .await?;
             let visible = wg.and_then(|w| w.visible_networks.as_ref());
             for (position, n) in (0_i64..).zip(visible.into_iter().flatten()) {
                 let network = lookup(

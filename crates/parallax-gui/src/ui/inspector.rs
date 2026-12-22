@@ -45,8 +45,6 @@ pub fn InspectorDrawer(
                 Some(("GUI", "px-tag"))
             } else if g.everyone {
                 Some(("everyone", "px-tag"))
-            } else if g.direct {
-                Some(("direct", "px-tag"))
             } else {
                 None
             };
@@ -96,7 +94,7 @@ pub fn InspectorDrawer(
                 badge: Some(("GUI".to_string(), "px-tag")),
                 on_close,
                 p { class: "text-xs text-px-ink-2 leading-relaxed",
-                    "Peers coming in over WireGuard or Tailscale are dropped on the GUI port unless one of their grants carries an explicit gui rule."
+                    "Peers coming in over WireGuard or Tailscale are dropped on the GUI port unless one of their grants or direct rules carries an explicit gui rule."
                 }
                 div { class: "space-y-1.5",
                     div { class: "px-label", "Peers with tunnel GUI access ({allowed.len()})" }
@@ -136,10 +134,10 @@ pub fn InspectorDrawer(
                 .peers
                 .iter()
                 .filter(|p| {
-                    snap.topology
-                        .edges
-                        .iter()
-                        .any(|e| e.from == p.id && grant_ids.contains(&e.to.as_str()))
+                    snap.topology.edges.iter().any(|e| {
+                        (e.from == p.id && e.to == tid)
+                            || (e.from == p.id && grant_ids.contains(&e.to.as_str()))
+                    })
                 })
                 .map(|p| p.name.as_str())
                 .collect();
@@ -286,6 +284,13 @@ pub fn InspectorDrawer(
                                 if let Some(real) = &r.real {
                                     div { class: "text-xs tabular-mono text-px-muted break-all", "↳ real {real}" }
                                 }
+                                if !r.sources.is_empty() {
+                                    div { class: "flex flex-wrap gap-1 pt-0.5",
+                                        for src in &r.sources {
+                                            span { class: "text-[10.5px] px-1.5 py-0.5 rounded bg-px-surface border border-px-border text-px-muted", "{src}" }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -332,11 +337,28 @@ pub fn InspectorDrawer(
                 }
             }
 
+            if !p.direct_rules.is_empty() {
+                div { class: "space-y-1",
+                    div { class: "px-label", "Direct Rules ({p.direct_rules.len()})" }
+                    div { class: "flex flex-wrap gap-1",
+                        for r in &p.direct_rules {
+                            span { class: "px-value", "{r}" }
+                        }
+                    }
+                }
+            }
+
             div { class: "space-y-1",
                 div { class: "px-label", "Effective Grants" }
-                div { class: "flex flex-wrap gap-1",
-                    for g in &p.grants {
-                        span { class: "text-xs px-2 py-0.5 rounded-full bg-px-elevated border border-px-border text-px-ink-2", "{g}" }
+                if p.grants.is_empty() {
+                    div { class: "text-xs text-px-muted",
+                        if p.direct_rules.is_empty() { "None" } else { "None (direct rules only)" }
+                    }
+                } else {
+                    div { class: "flex flex-wrap gap-1",
+                        for g in &p.grants {
+                            span { class: "text-xs px-2 py-0.5 rounded-full bg-px-elevated border border-px-border text-px-ink-2", "{g}" }
+                        }
                     }
                 }
             }

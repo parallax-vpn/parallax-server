@@ -166,12 +166,66 @@ pub(crate) fn describe_rule(rule: &Rule) -> String {
     }
 }
 
-/// The first grant of `tier` holding `rule`, for messages.
-fn grant_with<'a>(tier: &Tier<'a>, rule: &Rule) -> &'a str {
-    tier.grants
+/// Where `rule` comes from in `tier`, for messages: `of grant 'family'` or
+/// `(direct rule on peer 'dad-phone')`.
+fn rule_origin(tier: &Tier<'_>, rule: &Rule) -> String {
+    if let Some(g) = tier.grants.iter().find(|g| g.rules.contains(rule)) {
+        return format!("of grant '{}'", g.name);
+    }
+    let peers: Vec<&str> = tier
+        .peers
         .iter()
-        .find(|g| g.rules.contains(rule))
-        .map_or("", |g| g.name.as_str())
+        .filter(|p| p.rules.contains(rule))
+        .map(|p| p.name.as_str())
+        .collect();
+    match peers.as_slice() {
+        [one] => format!("(direct rule on peer '{one}')"),
+        many if !many.is_empty() => format!(
+            "(direct rule on peers {})",
+            many.iter()
+                .map(|p| format!("'{p}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => String::new(),
+    }
+}
+
+fn validate_rule(
+    config: &Config,
+    wan: Option<&str>,
+    ctx: &str,
+    rule: &Rule,
+    errors: &mut Vec<String>,
+) {
+    match rule {
+        Rule::AllNetworks | Rule::PublicDns | Rule::Gui => {}
+        Rule::Network { name } => {
+            if config.network(name).is_none() {
+                errors.push(format!("{ctx}: rule refers to unknown network '{name}'"));
+            }
+        }
+        Rule::Host { host, ports } => {
+            if let Some(problem) = host_problem(config, host) {
+                errors.push(format!("{ctx}: rule host {problem}"));
+            }
+            if let Some(problem) = ports_problem(ports) {
+                errors.push(format!("{ctx}: rule for {host}: {problem}"));
+            }
+        }
+        Rule::Service { name } => {
+            if config.service(name).is_none() {
+                errors.push(format!("{ctx}: rule refers to unknown service '{name}'"));
+            }
+        }
+        Rule::Internet => {
+            if wan.is_none() {
+                errors.push(format!(
+                    "{ctx}: internet rule needs server.wan_interface (or at least one network)"
+                ));
+            }
+        }
+    }
 }
 
 /// The label for a reach on `host`: the name with the address it resolved
@@ -435,70 +489,76 @@ impl<'a> Model<'a> {
             .or_else(|| network_of_host(self.config, host))
     }
 
+    /// Destinations a single rule resolves to in `tier`, in rule order.
+    pub(crate) fn reach_for_rule(&self, tier: &Tier<'_>, rule: &Rule) -> Vec<Reach<'a>> {
+        let mut out = Vec::new();
+        match rule {
+            Rule::AllNetworks => {
+                for n in &self.config.networks {
+                    out.push(Reach {
+                        label: format!("network {}", n.name),
+                        kind: ReachKind::Lan {
+                            network: n,
+                            real: n.subnet.trunc(),
+                            ports: None,
+                            proxied: false,
+                        },
+                    });
+                }
+            }
+            Rule::Network { name } => {
+                if let Some(n) = self.config.network(name) {
+                    out.push(Reach {
+                        label: format!("network {}", n.name),
+                        kind: ReachKind::Lan {
+                            network: n,
+                            real: n.subnet.trunc(),
+                            ports: None,
+                            proxied: false,
+                        },
+                    });
+                }
+            }
+            // Never every port of the home's public IP: `reach_at`
+            // gives a port forward named ports only.
+            Rule::Host { host, ports } => {
+                let ranges = (!ports.is_empty()).then(|| ranges(ports));
+                for ip in self.addresses(host) {
+                    let label = host_label(host, ip);
+                    if let Some(r) = self.reach_at(tier, label, ip, ranges.clone(), false) {
+                        out.push(r);
+                    }
+                }
+            }
+            Rule::Service { name } => {
+                if let Some(s) = self.config.service(name) {
+                    for ip in self.addresses(&s.host) {
+                        let label = format!("service {}", s.name);
+                        let ports = Some(ranges(&s.ports));
+                        if let Some(r) = self.reach_at(tier, label, ip, ports, s.is_proxied()) {
+                            out.push(r);
+                        }
+                    }
+                }
+            }
+            Rule::Internet => out.push(Reach {
+                label: "internet".to_string(),
+                kind: ReachKind::Internet,
+            }),
+            // DNS or gateway-local GUI: nothing to forward.
+            Rule::PublicDns | Rule::Gui => {}
+        }
+        out
+    }
+
     /// Every destination the tier's rules resolve to, in rule order, deduplicated.
     pub fn reaches(&self, tier: &Tier<'_>) -> Vec<Reach<'a>> {
         let mut out: Vec<Reach<'a>> = Vec::new();
-        let mut push = |r: Reach<'a>| {
-            if !out.contains(&r) {
-                out.push(r);
-            }
-        };
         for rule in &tier.rules {
-            match rule {
-                Rule::AllNetworks => {
-                    for n in &self.config.networks {
-                        push(Reach {
-                            label: format!("network {}", n.name),
-                            kind: ReachKind::Lan {
-                                network: n,
-                                real: n.subnet.trunc(),
-                                ports: None,
-                                proxied: false,
-                            },
-                        });
-                    }
+            for r in self.reach_for_rule(tier, rule) {
+                if !out.contains(&r) {
+                    out.push(r);
                 }
-                Rule::Network { name } => {
-                    if let Some(n) = self.config.network(name) {
-                        push(Reach {
-                            label: format!("network {}", n.name),
-                            kind: ReachKind::Lan {
-                                network: n,
-                                real: n.subnet.trunc(),
-                                ports: None,
-                                proxied: false,
-                            },
-                        });
-                    }
-                }
-                // Never every port of the home's public IP: `reach_at`
-                // gives a port forward named ports only.
-                Rule::Host { host, ports } => {
-                    let ranges = (!ports.is_empty()).then(|| ranges(ports));
-                    for ip in self.addresses(host) {
-                        let label = host_label(host, ip);
-                        if let Some(r) = self.reach_at(tier, label, ip, ranges.clone(), false) {
-                            push(r);
-                        }
-                    }
-                }
-                Rule::Service { name } => {
-                    if let Some(s) = self.config.service(name) {
-                        for ip in self.addresses(&s.host) {
-                            let label = format!("service {}", s.name);
-                            let ports = Some(ranges(&s.ports));
-                            if let Some(r) = self.reach_at(tier, label, ip, ports, s.is_proxied()) {
-                                push(r);
-                            }
-                        }
-                    }
-                }
-                Rule::Internet => push(Reach {
-                    label: "internet".to_string(),
-                    kind: ReachKind::Internet,
-                }),
-                // DNS or gateway-local GUI: nothing to forward.
-                Rule::PublicDns | Rule::Gui => {}
             }
         }
         out
@@ -763,10 +823,11 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
             );
         }
     }
-    let any_gui_grant = config.grants.iter().any(|g| g.rules.contains(&Rule::Gui));
+    let any_gui_grant = config.grants.iter().any(|g| g.rules.contains(&Rule::Gui))
+        || config.peers.iter().any(|p| p.rules.contains(&Rule::Gui));
     if any_gui_grant && (!gui.enabled || gui.listen.is_loopback()) {
         warnings.push(
-            "one or more grants include 'gui', but server.gui is disabled or loopback-only so no tunnel peer can reach it"
+            "one or more grants or peers include 'gui', but server.gui is disabled or loopback-only so no tunnel peer can reach it"
                 .into(),
         );
     }
@@ -1093,34 +1154,7 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
             warnings.push(format!("{ctx}: has no rules; it gives nothing"));
         }
         for rule in &g.rules {
-            match rule {
-                Rule::AllNetworks | Rule::PublicDns | Rule::Gui => {}
-                Rule::Network { name } => {
-                    if config.network(name).is_none() {
-                        errors.push(format!("{ctx}: rule refers to unknown network '{name}'"));
-                    }
-                }
-                Rule::Host { host, ports } => {
-                    if let Some(problem) = host_problem(config, host) {
-                        errors.push(format!("{ctx}: rule host {problem}"));
-                    }
-                    if let Some(problem) = ports_problem(ports) {
-                        errors.push(format!("{ctx}: rule for {host}: {problem}"));
-                    }
-                }
-                Rule::Service { name } => {
-                    if config.service(name).is_none() {
-                        errors.push(format!("{ctx}: rule refers to unknown service '{name}'"));
-                    }
-                }
-                Rule::Internet => {
-                    if wan.is_none() {
-                        errors.push(format!(
-                            "{ctx}: internet rule needs server.wan_interface (or at least one network)"
-                        ));
-                    }
-                }
-            }
+            validate_rule(config, wan, &ctx, rule, &mut errors);
         }
         // Union only: an everyone grant can't be taken away from anyone.
         let opens: Vec<String> = g
@@ -1154,9 +1188,9 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
                 .filter(|o| reaches_web_directly(config, o, &s.host))
             {
                 warnings.push(format!(
-                    "{ctx}: rule {} of grant '{}' reaches {} directly, which can bypass the hostname check for service '{}': other sites on that host may answer there",
+                    "{ctx}: rule {} {} reaches {} directly, which can bypass the hostname check for service '{}': other sites on that host may answer there",
                     describe_rule(o),
-                    grant_with(t, o),
+                    rule_origin(t, o),
                     s.host,
                     s.name
                 ));
@@ -1186,6 +1220,9 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
             if !seen.insert(g) {
                 errors.push(format!("{ctx}: lists grant '{g}' twice"));
             }
+        }
+        for rule in &p.rules {
+            validate_rule(config, wan, &ctx, rule, &mut errors);
         }
         let tier = tiers
             .iter()
@@ -1222,7 +1259,7 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
                             && !tier.is_some_and(|t| t.has(&Rule::Internet))
                         {
                             warnings.push(format!(
-                                "{ctx}: allowed_ips = full_tunnel routes everything through the gateway but none of its grants has an internet rule, so it reaches only what's granted"
+                                "{ctx}: allowed_ips = full_tunnel routes everything through the gateway but none of its grants or direct rules has an internet rule, so it reaches only what's granted"
                             ));
                         }
                         if let Some(mtu) = w.mtu {
@@ -2162,6 +2199,93 @@ mod tests {
                 "service 'immich': nginx_vhost is set on a proxied service (hostnames)"
             ),
             "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn direct_peer_rules_are_validated_like_grant_rules() {
+        let mut cfg = canonical_config();
+        cfg.peers[2].grants.clear();
+        cfg.peers[2].rules = vec![
+            Rule::Network {
+                name: "ghost".into(),
+            },
+            Rule::Service {
+                name: "nope".into(),
+            },
+            Rule::Host {
+                host: Host::Ip(Ipv4Addr::new(10, 99, 0, 1)),
+                ports: vec![PortSpec {
+                    first: 0,
+                    last: 0,
+                    proto: Some(Proto::Tcp),
+                }],
+            },
+        ];
+        let (errors, warnings) = check(&cfg);
+        assert!(
+            has(
+                &errors,
+                "peer 'sister-phone': rule refers to unknown network 'ghost'"
+            ),
+            "{errors:?}"
+        );
+        assert!(
+            has(
+                &errors,
+                "peer 'sister-phone': rule refers to unknown service 'nope'"
+            ),
+            "{errors:?}"
+        );
+        assert!(
+            has(
+                &errors,
+                "peer 'sister-phone': rule host 10.99.0.1 is not inside any configured network"
+            ),
+            "{errors:?}"
+        );
+        assert!(
+            has(&errors, "peer 'sister-phone': rule for 10.99.0.1:"),
+            "{errors:?}"
+        );
+        assert!(
+            !has(&warnings, "has no grants; it reaches nothing"),
+            "peer with direct rules must not get empty-access warning: {warnings:?}"
+        );
+
+        // Direct Rule::Gui triggers loopback warning; direct web rule triggers
+        // hostname-bypass provenance naming the peer; direct Rule::Internet
+        // satisfies full_tunnel without warning.
+        let mut cfg = canonical_config();
+        cfg.services[0].hostnames = vec!["immich.mydomain.com".into()];
+        cfg.peers[2].wireguard.as_mut().unwrap().allowed_ips = AllowedIpsStrategy::FullTunnel;
+        cfg.peers[2].rules = vec![
+            Rule::Gui,
+            Rule::Internet,
+            Rule::Host {
+                host: Host::Ip(Ipv4Addr::new(192, 168, 1, 5)),
+                ports: vec![PortSpec::one(Proto::Tcp, 443)],
+            },
+        ];
+        let (errors, warnings) = check(&cfg);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            has(
+                &warnings,
+                "one or more grants or peers include 'gui', but server.gui is disabled or loopback-only"
+            ),
+            "{warnings:?}"
+        );
+        assert!(
+            has(
+                &warnings,
+                "(direct rule on peer 'sister-phone') reaches 192.168.1.5 directly, which can bypass the hostname check for service 'immich'"
+            ),
+            "{warnings:?}"
+        );
+        assert!(
+            !has(&warnings, "full_tunnel"),
+            "direct Rule::Internet should satisfy full_tunnel: {warnings:?}"
         );
     }
 }

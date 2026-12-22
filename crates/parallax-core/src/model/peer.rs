@@ -51,9 +51,13 @@ impl std::str::FromStr for TransportKind {
 pub struct Peer {
     pub name: String,
     /// Names of the grants it has, besides every `everyone` grant. None:
-    /// it reaches only what those give.
+    /// it reaches only what those and its direct `rules` give.
     #[serde(default)]
     pub grants: Vec<String>,
+    /// Direct rules owned by this peer, in addition to its shared grants
+    /// and every `everyone` grant (ADR 0020). Skipped in TOML when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<super::Rule>,
     /// How much to log for this peer, whatever its grants say
     /// (docs/logging.md). Unset: the most detailed of its grants' levels,
     /// otherwise `server.logs.level`.
