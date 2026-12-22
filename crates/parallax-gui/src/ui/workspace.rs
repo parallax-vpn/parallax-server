@@ -470,11 +470,12 @@ impl WorkspaceState {
     }
 
     /// Navigate from a menu item: in a single-pane, single-tab layout replace
-    /// the view in place; once split or holding more than one tab, open a new
-    /// tab in the active pane instead of replacing the focused tab.
+    /// the view in place; once split or holding more than one tab, focus an
+    /// existing tab for `view` in the active pane or open a new tab there
+    /// instead of replacing the focused tab.
     pub fn navigate_menu(&mut self, view: NavView) {
         if self.pane_count() > 1 || self.tab_count() > 1 {
-            self.open_new_tab_in_active(view);
+            self.focus_or_open_in_active(view);
         } else {
             self.replace_active_view(view);
         }
@@ -1349,7 +1350,14 @@ mod tests {
             vec![NavView::Peers, NavView::Grants, NavView::Networks]
         );
 
-        // In a split (even when each pane has a single tab), menu navigation opens a new tab.
+        // Clicking a menu item that is already open in the active tab group focuses it instead of duplicating.
+        ws.navigate_menu(NavView::Peers);
+        assert_eq!(ws.tab_count(), 3);
+        assert_eq!(ws.active_view(), NavView::Peers);
+        assert_eq!(ws.active_pane_ref().unwrap().active_tab, 0);
+
+        // In a split (even when each pane has a single tab), menu navigation opens a new tab
+        // (and focuses an existing one in the active pane if present).
         let mut split_ws = WorkspaceState::new(NavView::Overview);
         let p1 = split_ws.active_pane;
         split_ws.split_pane_with(p1, SplitAxis::Horizontal, Some(NavView::Topology), false);
@@ -1358,6 +1366,14 @@ mod tests {
         split_ws.navigate_menu(NavView::Logs);
         assert_eq!(split_ws.tab_count(), 3);
         assert_eq!(split_ws.active_view(), NavView::Logs);
+        // Clicking Overview (open in the other pane, not the active pane) opens a new tab in the active pane.
+        split_ws.navigate_menu(NavView::Overview);
+        assert_eq!(split_ws.tab_count(), 4);
+        assert_eq!(split_ws.active_view(), NavView::Overview);
+        // Clicking Topology (already in the active pane) focuses it without adding another tab.
+        split_ws.navigate_menu(NavView::Topology);
+        assert_eq!(split_ws.tab_count(), 4);
+        assert_eq!(split_ws.active_view(), NavView::Topology);
         assert_eq!(
             split_ws
                 .active_pane_ref()
@@ -1366,7 +1382,7 @@ mod tests {
                 .iter()
                 .map(|t| t.view)
                 .collect::<Vec<_>>(),
-            vec![NavView::Topology, NavView::Logs]
+            vec![NavView::Topology, NavView::Logs, NavView::Overview]
         );
     }
 
