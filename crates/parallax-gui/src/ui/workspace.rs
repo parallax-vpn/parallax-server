@@ -469,6 +469,17 @@ impl WorkspaceState {
         }
     }
 
+    /// Navigate from a menu item: in a single-pane, single-tab layout replace
+    /// the view in place; once split or holding more than one tab, open a new
+    /// tab in the active pane instead of replacing the focused tab.
+    pub fn navigate_menu(&mut self, view: NavView) {
+        if self.pane_count() > 1 || self.tab_count() > 1 {
+            self.open_new_tab_in_active(view);
+        } else {
+            self.replace_active_view(view);
+        }
+    }
+
     /// Bring `view` to the front without losing a tab: the active tab if it already shows it, else a tab that
     /// does (in the active pane first, then any pane), else a new tab in the active pane when `may_open`.
     /// Only when no tab may be opened (simple mode, one page at a time) is the active tab's view replaced.
@@ -1313,6 +1324,50 @@ mod tests {
         // New IDs allocated after restore must not collide with existing IDs.
         let new_tab = restored.workspace.open_new_tab_in_active(NavView::Logs);
         assert!(new_tab > 3);
+    }
+
+    #[test]
+    fn navigate_menu_replaces_single_tab_and_opens_new_tab_when_split_or_multi_tab() {
+        let mut ws = WorkspaceState::new(NavView::Overview);
+        ws.navigate_menu(NavView::Peers);
+        assert_eq!(ws.tab_count(), 1);
+        assert_eq!(ws.active_view(), NavView::Peers);
+
+        // Once there is more than one tab, menu navigation opens a new tab instead of replacing.
+        ws.open_new_tab_in_active(NavView::Grants);
+        assert_eq!(ws.tab_count(), 2);
+        ws.navigate_menu(NavView::Networks);
+        assert_eq!(ws.tab_count(), 3);
+        assert_eq!(ws.active_view(), NavView::Networks);
+        assert_eq!(
+            ws.active_pane_ref()
+                .unwrap()
+                .tabs
+                .iter()
+                .map(|t| t.view)
+                .collect::<Vec<_>>(),
+            vec![NavView::Peers, NavView::Grants, NavView::Networks]
+        );
+
+        // In a split (even when each pane has a single tab), menu navigation opens a new tab.
+        let mut split_ws = WorkspaceState::new(NavView::Overview);
+        let p1 = split_ws.active_pane;
+        split_ws.split_pane_with(p1, SplitAxis::Horizontal, Some(NavView::Topology), false);
+        assert_eq!(split_ws.pane_count(), 2);
+        assert_eq!(split_ws.tab_count(), 2);
+        split_ws.navigate_menu(NavView::Logs);
+        assert_eq!(split_ws.tab_count(), 3);
+        assert_eq!(split_ws.active_view(), NavView::Logs);
+        assert_eq!(
+            split_ws
+                .active_pane_ref()
+                .unwrap()
+                .tabs
+                .iter()
+                .map(|t| t.view)
+                .collect::<Vec<_>>(),
+            vec![NavView::Topology, NavView::Logs]
+        );
     }
 
     #[test]

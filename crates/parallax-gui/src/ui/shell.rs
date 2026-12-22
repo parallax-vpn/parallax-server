@@ -562,7 +562,7 @@ pub fn AppShell(
         layouts_open.set(false);
         tab_menu_pane.set(None);
         tab_context_menu.set(None);
-        workspace.write().replace_active_view(target);
+        workspace.write().navigate_menu(target);
         if !matches!(target, NavView::Topology | NavView::Peers) {
             inspector_open.set(false);
         }
