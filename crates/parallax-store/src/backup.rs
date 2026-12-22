@@ -240,6 +240,23 @@ impl Store {
             if found.as_ref() != expected {
                 return Err(Error::Changed(self.path.clone()));
             }
+            // Record the highest live credential generation before wiping rows
+            // so the post-restore bump is strictly higher than both the live
+            // database and the backup (preventing an in-flight login from
+            // surviving restore if backup_gen + 1 == live_gen).
+            let live_max_gen: i64 = if bump_auth_gen {
+                self.rows(
+                    "SELECT COALESCE(MAX(password_gen), 0) FROM gui_users",
+                    Vec::new(),
+                )
+                .await?
+                .first()
+                .map(|r| r.get::<i64>(0))
+                .transpose()?
+                .unwrap_or(0)
+            } else {
+                0
+            };
             // Parents before children: delete in reverse, fill in order,
             // and every reference holds throughout. This machine's runtime
             // state stays: the backup's is older.
@@ -285,8 +302,8 @@ impl Store {
             if bump_auth_gen {
                 // Invalidate any in-flight GUI login started before this restore.
                 self.exec(
-                    "UPDATE gui_users SET password_gen = password_gen + 1",
-                    Vec::new(),
+                    "UPDATE gui_users SET password_gen = MAX(password_gen, ?1) + 1",
+                    vec![turso::Value::Integer(live_max_gen)],
                 )
                 .await?;
             }

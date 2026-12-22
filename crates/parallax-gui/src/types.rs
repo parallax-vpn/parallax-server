@@ -19,10 +19,60 @@ pub struct AuthStatus {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PasswordRequest {
     pub password: String,
     #[serde(default)]
     pub setup_token: Option<String>,
+}
+
+/// One row of `GET /api/auth/sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRow {
+    /// Opaque random session identifier (never the cookie token or its digest).
+    pub id: String,
+    /// "Chrome on Windows", or "Unknown browser" for sessions without a saved label.
+    pub device: String,
+    /// Unix timestamp (seconds) when the session was created.
+    pub created_at: i64,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionsResponse {
+    pub sessions: Vec<SessionRow>,
+}
+
+/// Body of `POST /api/auth/sessions/revoke`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeSessionRequest {
+    pub id: String,
+}
+
+/// Body of `POST /api/auth/password`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+    /// Sign out every other browser (on unless the user unticks it).
+    #[serde(default = "default_true")]
+    pub sign_out_others: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl std::fmt::Debug for ChangePasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangePasswordRequest")
+            .field("current_password", &"[REDACTED]")
+            .field("new_password", &"[REDACTED]")
+            .field("sign_out_others", &self.sign_out_others)
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for PasswordRequest {
@@ -161,6 +211,18 @@ pub struct GrantRow {
     pub log_dns: Option<bool>,
     pub rules: Vec<String>,
     pub peers: Vec<String>,
+}
+
+/// The device icon chosen for each peer (`GET /api/peer-icons`): peer name to icon key. A peer
+/// with no entry gets the default icon.
+pub type PeerIcons = std::collections::BTreeMap<String, String>;
+
+/// `POST /api/peer-icons`: choose `peer`'s icon, or clear it with `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerIconRequest {
+    pub peer: String,
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
