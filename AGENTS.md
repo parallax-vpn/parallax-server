@@ -26,11 +26,15 @@ workflow notes in `git@github.com:parallax-vpn/parallax-lab.git`.
 ## Before you push
 
 ```sh
+./dev/build-gui-assets.sh                                            # after changes under crates/parallax-gui/ or assets/
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p parallax-gui-web --target wasm32-unknown-unknown -- -D warnings
 cargo test --workspace
-sudo ./tests/integration/netns.sh   # after changes to generate/ or apply
+sudo ./tests/integration/netns.sh                                    # after changes to generate/ or apply
 ```
+
+If you edited any `.js` file, also run `node --check <file>`.
 
 The netns test needs Linux, root, and `nft`, `wg`, `ip`, `dnsmasq`, `dig`,
 `curl`, `openssl`, `ping` and `python3`; `NETNS_DAEMON=unit` also needs
@@ -79,6 +83,27 @@ Golden files: after an intended generator change, run
   netns integration tests for packet behaviour.
 - `unsafe` is forbidden.
 
+## Web GUI (`crates/parallax-gui`)
+
+Read `crates/parallax-gui/AGENTS.md` before changing the web GUI, CSS, icons,
+or client scripts. Visual craft and motion are encouraged, but not at the
+expense of maintainability, security, or accessibility:
+
+- Keep UI state, interactions, and icons in Rust/Dioxus and Tailwind CSS.
+  Reserve JavaScript for browser APIs Dioxus cannot express cleanly (WebGL
+  surfaces in `bead.js` / `bead-stage.js`, anti-FOWT theme bootstrap in
+  `theme.js`).
+- Never embed multi-line JS in `.rs` string literals, mutate or clone
+  Dioxus-owned DOM nodes, pass stored/dynamic text to `innerHTML`, or ship
+  dev-only debug panels (`?tune`, etc.) in production assets.
+- Do not vendor JS icon/UI libraries or copy third-party SVG paths without
+  attribution; every third-party font or asset must ship its license notice in
+  release artifacts (`THIRD-PARTY-LICENSES` and Docker images) and be
+  documented in `assets/README.md`.
+- Always smoke-test GUI changes in a real browser (desktop + phone width,
+  dark + light, keyboard tabbing) — SSR tests alone do not catch WASM runtime
+  bugs such as Dioxus's `inert="false"` handling.
+
 ## Logo, icons and branding
 
 `assets/README.md` says what the project needs (logo, app and tray icons,
@@ -89,7 +114,10 @@ adding or changing anything under `assets/`.
 
 - Commit subjects: `area: what changed`, lower case (`validate: reject ...`).
 - No AI `Co-authored-by` trailers in commit messages.
-- One PR per change. Keep descriptions short: what, why, how it was tested.
+- One PR per change. Keep visual/layout redesigns separate from database
+  migrations, auth changes, or new backend endpoints when practical so each
+  can be reviewed cleanly. Keep descriptions short: what, why, how it was
+  tested.
 - The repo is public. Never commit hostnames, IPs, domains or anything else
   about a real deployment. Use the example scenario's values.
 
