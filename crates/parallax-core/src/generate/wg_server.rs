@@ -54,9 +54,17 @@ pub fn render(model: &Model<'_>, fs: &dyn FileSystem) -> Result<Artifact> {
         let Some(w) = &peer.wireguard else { continue };
         let Some(addr) = w.address else { continue };
         s.push('\n');
-        let _ = match model.tier_of(peer) {
-            Some(tier) => writeln!(s, "# {} (grants {})", peer.name, tier.label()),
-            None => writeln!(s, "# {} (no grants)", peer.name),
+        let own_grants = crate::tier::grant_names(model.config(), peer);
+        let _ = match (own_grants.is_empty(), peer.rules.is_empty()) {
+            (false, true) => writeln!(s, "# {} (grants {})", peer.name, own_grants.join("+")),
+            (false, false) => writeln!(
+                s,
+                "# {} (grants {}, direct rules)",
+                peer.name,
+                own_grants.join("+")
+            ),
+            (true, false) => writeln!(s, "# {} (direct rules)", peer.name),
+            (true, true) => writeln!(s, "# {} (no grants)", peer.name),
         };
         s.push_str("[Peer]\n");
         let _ = writeln!(s, "PublicKey = {}", w.public_key);

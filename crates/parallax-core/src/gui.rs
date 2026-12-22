@@ -654,12 +654,14 @@ fn rule_targets(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReachKey {
     Lan {
+        label: String,
         network: String,
         real: ipnet::Ipv4Net,
         ports: Option<Vec<(&'static str, u16, u16)>>,
         proxied: bool,
     },
     HomePublic {
+        label: String,
         address: Ipv4Addr,
         ports: Vec<(&'static str, u16, u16)>,
         proxied: bool,
@@ -675,6 +677,7 @@ fn reach_key(r: &crate::validate::Reach<'_>) -> ReachKey {
             ports,
             proxied,
         } => ReachKey::Lan {
+            label: r.label.clone(),
             network: network.name.clone(),
             real: *real,
             ports: ports.as_deref().map(tier::canonical_port_ranges),
@@ -685,6 +688,7 @@ fn reach_key(r: &crate::validate::Reach<'_>) -> ReachKey {
             ports,
             proxied,
         } => ReachKey::HomePublic {
+            label: r.label.clone(),
             address: *address,
             ports: tier::canonical_port_ranges(ports),
             proxied: *proxied,
@@ -1553,5 +1557,36 @@ mod tests {
         let mom = eq_access.iter().find(|p| p.peer == "mom-phone").unwrap();
         assert_eq!(mom.reaches.len(), 1);
         assert_eq!(mom.reaches[0].sources, [AccessSource::Direct]);
+
+        // Distinct rules on the same IP:port (service `immich` via grant vs
+        // inline `host:192.168.1.5:443/tcp` direct rule) must keep separate
+        // provenance rather than crediting both sources to each reach.
+        let mut sep_cfg = canonical_config();
+        sep_cfg.peers[2]
+            .rules
+            .push("host:192.168.1.5:443/tcp".parse().unwrap());
+        let sep_model = Model::resolve(&sep_cfg, today()).unwrap();
+        let sep_access = peer_access_list(&sep_model);
+        let sep_sister = sep_access
+            .iter()
+            .find(|p| p.peer == "sister-phone")
+            .unwrap();
+        let svc_reach = sep_sister
+            .reaches
+            .iter()
+            .find(|r| r.label == "service immich")
+            .unwrap();
+        let host_reach = sep_sister
+            .reaches
+            .iter()
+            .find(|r| r.label == "host 192.168.1.5")
+            .unwrap();
+        assert_eq!(
+            svc_reach.sources,
+            [AccessSource::Grant {
+                name: "family".into()
+            }]
+        );
+        assert_eq!(host_reach.sources, [AccessSource::Direct]);
     }
 }

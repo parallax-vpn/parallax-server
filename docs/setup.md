@@ -458,13 +458,14 @@ Cloudflare truncates them and deletes them within 25 hours. Both are reached
 by IP address, so there's no lookup before the lookup, and their
 certificates are checked against `server.proxy.upstream_ca`.
 
-## Grants
+## Grants and direct peer rules
 
-What a device reaches is set by **grants**: named bundles of rules
+What a device reaches is set by **grants** — named bundles of rules
 (`all_networks`, `network`, `host` with ports, `service`, `internet`,
-`public_dns`). A peer has any number of them and reaches what they give
-together; rules only add. A grant with `everyone = true` applies to every
-peer, current and future:
+`public_dns`, `gui`) — plus optional **direct rules** attached to a single
+peer (`[[peer]] rules = [...]`) for one-off access that does not need a shared
+grant. A peer reaches the union of its direct rules, its attached grants, and
+every `everyone = true` grant; rules only add:
 
 ```toml
 [[grant]]
@@ -477,19 +478,23 @@ everyone = true
 rules = [{ kind = "public_dns" }]
 ```
 
-A peer's address never encodes its access, so changing its grants needs no
-new client config, with one exception: a WireGuard peer with `allowed_ips =
-grants_only` routes only what its grants reach, so after giving it a new
-destination, export its config again (`parallax export <peer>`).
+A peer's address never encodes its access, so changing its grants or direct
+rules needs no new client config, with one exception: a WireGuard peer with
+`allowed_ips = grants_only` routes only what its rules reach, so after giving
+it a new destination, export its config again (`parallax export <peer>`).
 
-Manage grants from the command line, from either side (in Docker, prefix each
-with `sudo docker compose exec parallax`; natively, `sudo`):
+Manage grants and direct peer rules from the command line, from either side
+(in Docker, prefix each with `sudo docker compose exec parallax`; natively,
+`sudo`):
 
 ```sh
 parallax grant create photos service:immich public_dns
 parallax grant attach photos --to sister-phone,mom-tablet
 parallax grant rule add photos host:nas.mydomain.com:139/tcp,445/tcp
 parallax peer grants laptop add photos      # or: set a,b / remove photos
+parallax peer rules guest-phone add host:192.168.1.5:8080/tcp  # or: set / remove
+parallax peer copy-access --from sister-phone --to mom-tablet  # copies grants + direct rules
+parallax peer promote guest-phone --grant guests --attach friend-tv
 parallax grant everyone public on
 parallax grant show                          # every grant, its rules, who has it
 ```
@@ -514,7 +519,7 @@ template's access and client settings.
 Parallax's DNS server answers each peer only the names it may reach: the
 zones of its granted networks and the hostnames of its granted services.
 Names outside your zones are answered only for peers with a `public_dns`
-rule in their grants, through `server.dns.public_resolver` (default
+rule in their grants or direct rules, through `server.dns.public_resolver` (default
 `1.1.1.1`):
 
 ```toml

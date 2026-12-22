@@ -1,5 +1,5 @@
 //! Access topology. Desktop (`>= md`): peers and targets in two columns with the
-//! grants as pills on the SVG bezier wires between them (direct grants have no pill:
+//! grants as pills on the SVG bezier wires between them (direct peer rules have no pill:
 //! their wires run straight from peer to target), plus a mobile
 //! tap-to-trace segmented view (`< md`) that requires no horizontal scrolling.
 
@@ -146,7 +146,7 @@ pub fn TopologyPanel(
 
     let trace_summary = selected_node
         .as_deref()
-        .and_then(|sel| summarize_trace(&topology, sel, connected));
+        .and_then(|sel| summarize_trace(&topology, sel, connected, traced_edges));
 
     let stage = *mobile_stage.read();
     let traced_peers_count = connected
@@ -562,8 +562,15 @@ fn summarize_trace(
     topology: &TopologyDto,
     selected: &str,
     connected: Option<&HashSet<String>>,
+    traced_edges: Option<&HashSet<usize>>,
 ) -> Option<(String, String)> {
     let set = connected?;
+    let direct_edges = traced_edges.map_or(0, |edges| {
+        edges
+            .iter()
+            .filter(|&&i| topology.edges.get(i).is_some_and(|e| e.kind == "direct"))
+            .count()
+    });
     if let Some(p) = topology.peers.iter().find(|p| p.id == selected) {
         let grants = topology
             .grants
@@ -575,13 +582,16 @@ fn summarize_trace(
             .iter()
             .filter(|t| set.contains(&t.id))
             .count();
+        let via = match (grants, direct_edges) {
+            (g, d) if g > 0 && d > 0 => {
+                format!("{} + {d} direct", plural(g, "grant", "grants"))
+            }
+            (0, d) if d > 0 => format!("{d} direct"),
+            (g, _) => plural(g, "grant", "grants"),
+        };
         return Some((
             p.name.clone(),
-            format!(
-                "{} → {}",
-                plural(grants, "grant", "grants"),
-                plural(targets, "target", "targets")
-            ),
+            format!("{via} → {}", plural(targets, "target", "targets")),
         ));
     }
     if let Some(g) = topology.grants.iter().find(|g| g.id == selected) {
@@ -615,14 +625,20 @@ fn summarize_trace(
             .iter()
             .filter(|p| set.contains(&p.id))
             .count();
-        return Some((
-            t.name.clone(),
-            format!(
+        let summary = match (grants, direct_edges) {
+            (g, d) if g > 0 && d > 0 => format!(
+                "{} via {} + direct",
+                plural(peers, "peer", "peers"),
+                plural(g, "grant", "grants")
+            ),
+            (0, d) if d > 0 => format!("{} (direct)", plural(peers, "peer", "peers")),
+            (g, _) => format!(
                 "{} via {}",
                 plural(peers, "peer", "peers"),
-                plural(grants, "grant", "grants")
+                plural(g, "grant", "grants")
             ),
-        ));
+        };
+        return Some((t.name.clone(), summary));
     }
     None
 }

@@ -94,7 +94,7 @@ pub fn InspectorDrawer(
                 badge: Some(("GUI".to_string(), "px-tag")),
                 on_close,
                 p { class: "text-xs text-px-ink-2 leading-relaxed",
-                    "Peers coming in over WireGuard or Tailscale are dropped on the GUI port unless one of their grants carries an explicit gui rule."
+                    "Peers coming in over WireGuard or Tailscale are dropped on the GUI port unless one of their grants or direct rules carries an explicit gui rule."
                 }
                 div { class: "space-y-1.5",
                     div { class: "px-label", "Peers with tunnel GUI access ({allowed.len()})" }
@@ -350,9 +350,15 @@ pub fn InspectorDrawer(
 
             div { class: "space-y-1",
                 div { class: "px-label", "Effective Grants" }
-                div { class: "flex flex-wrap gap-1",
-                    for g in &p.grants {
-                        span { class: "text-xs px-2 py-0.5 rounded-full bg-px-elevated border border-px-border text-px-ink-2", "{g}" }
+                if p.grants.is_empty() {
+                    div { class: "text-xs text-px-muted",
+                        if p.direct_rules.is_empty() { "None" } else { "None (direct rules only)" }
+                    }
+                } else {
+                    div { class: "flex flex-wrap gap-1",
+                        for g in &p.grants {
+                            span { class: "text-xs px-2 py-0.5 rounded-full bg-px-elevated border border-px-border text-px-ink-2", "{g}" }
+                        }
                     }
                 }
             }

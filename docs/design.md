@@ -13,7 +13,7 @@ crates/parallax-core/           pure library, no I/O of its own
   src/model/                    serde types: Config, ServerConfig, Network, Service,
                                 Grant, Rule, Peer (+ Platform); legacy.rs reads
                                 template-era TOML
-  src/tier.rs                   peers with the same effective rule set form a tier
+  src/tier.rs                   tiers: grant-only peers by grant set, direct-rule peers by canonical rule set
   src/grants.rs                 changing grants, direct peer rules, copy-access and promote (CLI, GUI)
   src/gui.rs                    read-only peer access summary and topology graph view models
   src/headscale.rs              Headscale's users and nodes, read through its API (ADR 0014);
@@ -125,10 +125,12 @@ pub struct Peer {
 
 Access is named shared grants (ADR 0010) plus optional direct per-peer rules
 (ADR 0020). A peer reaches the union of its direct `rules`, its attached
-`grants`, and every `everyone` grant; rules only add. Peers with the same
-effective rule set form a **tier** (`tier.rs`), and every generator works per
-tier: one firewall chain, one DNS and one proxy entry each, built from the
-union (so peers with identical copied direct rules still share one tier). A WireGuard peer's address is the lowest
+`grants`, and every `everyone` grant; rules only add. Grant-only peers with the
+same grant set form a **tier** (`tier.rs`), preserving ADR 0010 tier labels and
+numbering; peers with direct rules group by their canonical effective rule set
+(so peers with identical copied direct rules still share one tier). Every
+generator works per tier: one firewall chain, one DNS and one proxy entry each,
+built from the union. A WireGuard peer's address is the lowest
 free one of the supernet and says nothing about access, so changing its
 grants changes neither the address nor its client config (except
 `AllowedIPs` under `grants_only`). How the client is set up (DNS mode,

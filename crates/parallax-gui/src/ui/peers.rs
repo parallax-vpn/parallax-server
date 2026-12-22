@@ -86,12 +86,15 @@ pub fn PeersPanel(
                                     }
                                     td { class: "px-td tabular-mono text-px-ink-2 break-all", "{p.identity}" }
                                     td { class: "px-td",
-                                        if p.grants.is_empty() {
+                                        if p.grants.is_empty() && p.direct_rules.is_empty() {
                                             span { class: "text-px-muted", "—" }
                                         } else {
                                             div { class: "flex flex-wrap gap-1",
                                                 for g in &p.grants {
                                                     span { class: "px-tag", "{g}" }
+                                                }
+                                                if !p.direct_rules.is_empty() {
+                                                    span { class: "px-tag", "{p.direct_rules.len()} direct" }
                                                 }
                                             }
                                         }
@@ -159,10 +162,13 @@ pub fn PeersPanel(
                                     if p.log_dns { "log: {p.log_level} + dns" } else { "log: {p.log_level}" }
                                 }
                             }
-                            if !p.grants.is_empty() {
+                            if !p.grants.is_empty() || !p.direct_rules.is_empty() {
                                 div { class: "flex flex-wrap gap-1 pt-0.5",
                                     for g in &p.grants {
                                         span { class: "px-tag", "{g}" }
+                                    }
+                                    if !p.direct_rules.is_empty() {
+                                        span { class: "px-tag", "{p.direct_rules.len()} direct" }
                                     }
                                 }
                             }

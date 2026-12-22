@@ -1259,7 +1259,7 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
                             && !tier.is_some_and(|t| t.has(&Rule::Internet))
                         {
                             warnings.push(format!(
-                                "{ctx}: allowed_ips = full_tunnel routes everything through the gateway but none of its grants has an internet rule, so it reaches only what's granted"
+                                "{ctx}: allowed_ips = full_tunnel routes everything through the gateway but none of its grants or direct rules has an internet rule, so it reaches only what's granted"
                             ));
                         }
                         if let Some(mtu) = w.mtu {

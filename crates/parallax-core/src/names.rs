@@ -308,26 +308,10 @@ impl<'a> Opens<'a> {
     fn key(&self) -> Opening<'a> {
         Opening {
             name: self.name,
-            ports: self.ports.as_ref().map(|ports| {
-                let mut sorted: Vec<_> = ports
-                    .iter()
-                    .map(|r| (r.proto.as_str(), r.first, r.last))
-                    .collect();
-                sorted.sort_unstable();
-                // `442-443/tcp` and `442/tcp, 443/tcp` open the same.
-                let mut key: Vec<(&'static str, u16, u16)> = Vec::new();
-                for (proto, first, last) in sorted {
-                    match key.last_mut() {
-                        Some(prev)
-                            if prev.0 == proto && u32::from(first) <= u32::from(prev.2) + 1 =>
-                        {
-                            prev.2 = prev.2.max(last);
-                        }
-                        _ => key.push((proto, first, last)),
-                    }
-                }
-                key
-            }),
+            ports: self
+                .ports
+                .as_deref()
+                .map(crate::tier::canonical_port_ranges),
             proxied: self.proxied,
         }
     }
@@ -389,6 +373,8 @@ struct Before<'a> {
     holdings: BTreeMap<&'a str, BTreeSet<&'a str>>,
     /// Grants of `old` that `new` doesn't have: one may have been renamed.
     gone: BTreeSet<&'a str>,
+    /// Peers of `old` that `new` doesn't have: one may have been renamed.
+    gone_peers: BTreeSet<&'a str>,
     /// `old`'s `everyone` grants.
     everyone: BTreeSet<&'a str>,
     /// Grants a tier of `old` that doesn't reach everything held.
@@ -437,6 +423,12 @@ impl<'a> Before<'a> {
                 .map(|g| g.name.as_str())
                 .filter(|g| new.grant(g).is_none())
                 .collect(),
+            gone_peers: old
+                .peers
+                .iter()
+                .map(|p| p.name.as_str())
+                .filter(|p| new.peer(p).is_none())
+                .collect(),
         }
     }
 
@@ -447,13 +439,21 @@ impl<'a> Before<'a> {
     }
 
     /// `peer` held `opening` in `old` either via a direct rule or via any of
-    /// its grants.
+    /// its grants. For a peer new by name (a rename), check whether any gone
+    /// peer of `old` held `opening`, mirroring how `was()` handles renamed grants.
     fn peer_had_opening(&self, peer: &str, opening: &Opening<'_>) -> bool {
-        self.peer_opened(peer, opening)
-            || self
-                .holdings
-                .get(peer)
-                .is_some_and(|grants| grants.iter().any(|g| self.opened(g, opening)))
+        let held_by = |name: &str| {
+            self.peer_opened(name, opening)
+                || self
+                    .holdings
+                    .get(name)
+                    .is_some_and(|grants| grants.iter().any(|g| self.opened(g, opening)))
+        };
+        if self.holdings.contains_key(peer) {
+            held_by(peer)
+        } else {
+            self.gone_peers.iter().any(|p| held_by(p))
+        }
     }
 
     /// The grants of `old` that `grant` of `new` carries on: itself, or
@@ -1857,6 +1857,20 @@ mod tests {
             Some(&bad),
             Some(HOME),
             &unrelated,
+            Some(HOME),
+            &FakeResolver::new(),
+            &known
+        )
+        .is_ok());
+
+        // Renaming a peer with an already-broken direct rule preserves its
+        // access and is accepted, just like renaming a peer on a broken grant.
+        let mut renamed = bad.clone();
+        renamed.peers[2].name = "sis".into();
+        assert!(check_save(
+            Some(&bad),
+            Some(HOME),
+            &renamed,
             Some(HOME),
             &FakeResolver::new(),
             &known

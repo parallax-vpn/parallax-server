@@ -235,12 +235,18 @@ pub struct PromoteOutcome {
     pub attached: Vec<String>,
 }
 
-/// Add direct rules to a peer, after its existing direct rules.
+/// Add direct rules to a peer, after its existing direct rules. Equivalent
+/// host-port spellings (such as `80/tcp,81/tcp` and `80-81/tcp`) count as
+/// already present so duplicate spellings cannot coexist.
 pub fn peer_add_rules(config: &mut Config, peer: &str, rules: &[Rule]) -> Result<Added> {
     let p = peer_mut(config, peer)?;
     let mut out = Added::default();
     for rule in rules {
-        let new = !p.rules.contains(rule);
+        let key = crate::tier::canonical_rule(rule);
+        let new = !p
+            .rules
+            .iter()
+            .any(|r| crate::tier::canonical_rule(r) == key);
         if new {
             p.rules.push(rule.clone());
         }
@@ -276,11 +282,16 @@ pub fn peer_remove_rules(config: &mut Config, peer: &str, rules: &[Rule]) -> Res
     Ok(())
 }
 
-/// Replace a peer's direct rules with `rules` (deduplicated, preserving order).
+/// Replace a peer's direct rules with `rules` (deduplicated by canonical rule,
+/// preserving order).
 pub fn peer_set_rules(config: &mut Config, peer: &str, rules: &[Rule]) -> Result<()> {
     let mut list: Vec<Rule> = Vec::new();
     for r in rules {
-        if !list.contains(r) {
+        let key = crate::tier::canonical_rule(r);
+        if !list
+            .iter()
+            .any(|existing| crate::tier::canonical_rule(existing) == key)
+        {
             list.push(r.clone());
         }
     }
@@ -709,6 +720,20 @@ mod tests {
 
         peer_set_rules(&mut cfg, "sister-phone", &[]).unwrap();
         assert!(cfg.peer("sister-phone").unwrap().rules.is_empty());
+
+        // Equivalent port spellings deduplicate on add and set.
+        let added = peer_add_rules(
+            &mut cfg,
+            "sister-phone",
+            &[
+                rule("host:192.168.1.9:80/tcp,81/tcp"),
+                rule("host:192.168.1.9:80-81/tcp"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(added.added, ["host:192.168.1.9:80/tcp,81/tcp"]);
+        assert_eq!(added.already, ["host:192.168.1.9:80-81/tcp"]);
+        assert_eq!(cfg.peer("sister-phone").unwrap().rules.len(), 1);
     }
 
     #[test]

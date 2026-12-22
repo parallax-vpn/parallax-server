@@ -1,8 +1,9 @@
-//! Tiers: peers with the same effective rule set (from their own grants,
-//! every `everyone` grant, and any direct `peer.rules` per ADR 0020) form one
-//! tier, and every generator works per tier, not per peer. A tier gets one
-//! firewall chain, one DNS and one proxy entry, built from the union of its
-//! rules, so a hundred peers with the same access cost what one does.
+//! Tiers: grant-only peers with the same effective grants (their own plus every
+//! `everyone` grant) form one tier (preserving ADR 0010 labels and numbering),
+//! while peers with direct `peer.rules` (ADR 0020) are grouped by their
+//! canonical effective rule set. Every generator works per tier, not per peer:
+//! one firewall chain, one DNS and one proxy entry, built from the union of
+//! its rules, so a hundred peers with the same access cost what one does.
 //!
 //! Tiers come from the configuration alone (every peer, enabled or not), so
 //! they and their numbering don't change when a peer expires. Which
@@ -39,7 +40,7 @@ pub(crate) fn canonical_ports(ports: &[PortSpec]) -> Vec<(&'static str, u16, u16
 /// Canonical form of a [`Rule`] for deduplicating and grouping peers by their
 /// effective rule set (independent of rule or port listing order).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum CanonicalRule {
+pub(crate) enum CanonicalRule {
     AllNetworks,
     Network(String),
     Host {
@@ -53,7 +54,7 @@ enum CanonicalRule {
     Gui,
 }
 
-fn canonical_rule(rule: &Rule) -> CanonicalRule {
+pub(crate) fn canonical_rule(rule: &Rule) -> CanonicalRule {
     match rule {
         Rule::AllNetworks => CanonicalRule::AllNetworks,
         Rule::Network { name } => CanonicalRule::Network(name.clone()),
@@ -84,11 +85,13 @@ pub struct Tier<'a> {
 impl Tier<'_> {
     /// Human-readable, unique tier label for comments and logs:
     /// - pure grant tiers: grant names joined by `+` (`family+photos`);
-    /// - tiers with direct peer rules: `family+direct(dad-phone)` or
-    ///   `direct(laptop,travel-router)`.
+    /// - tiers with direct peer rules: `family+direct(dad-phone)`,
+    ///   `direct(laptop,travel-router)`, or `direct(dev1,dev2 +3)` when more
+    ///   than two peers share the direct tier so firewall comments stay short.
     ///
-    /// Grant and peer names hold no `+`, `(`, `)`, or `,`, so the label is
-    /// unambiguous and unique across tiers.
+    /// Grant and peer names hold no `+`, `(`, `)`, or `,`, and each peer
+    /// belongs to at most one tier, so even the shortened label is unique
+    /// across tiers.
     pub fn label(&self) -> String {
         let grants = self
             .grants
@@ -102,26 +105,51 @@ impl Tier<'_> {
             .filter(|p| !p.rules.is_empty())
             .map(|p| p.name.as_str())
             .collect();
+        let format_direct = |names: &[&str]| match names {
+            [] => String::new(),
+            [a] => format!("direct({a})"),
+            [a, b] => format!("direct({a},{b})"),
+            [a, b, rest @ ..] => format!("direct({a},{b} +{})", rest.len()),
+        };
         match (grants.is_empty(), direct.is_empty()) {
             (false, true) => grants,
-            (false, false) => format!("{grants}+direct({})", direct.join(",")),
-            (true, false) => format!("direct({})", direct.join(",")),
-            (true, true) => format!(
-                "direct({})",
-                self.peers
-                    .iter()
-                    .map(|p| p.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
+            (false, false) => format!("{grants}+{}", format_direct(&direct)),
+            (true, false) => format_direct(&direct),
+            (true, true) => {
+                let all: Vec<&str> = self.peers.iter().map(|p| p.name.as_str()).collect();
+                format_direct(&all)
+            }
         }
     }
 
-    /// 16 hex digits naming the tier by its label, not its position, so
-    /// the firewall can tell its sets apart while it builds the rules. It
-    /// then renames each set after its members and rules (issue #35).
+    /// 16 hex digits naming the tier by its full grants and direct peer list
+    /// (not truncated), so the firewall can tell its sets apart while it builds
+    /// the rules. It then renames each set after its members and rules (#35).
     pub fn key(&self) -> String {
-        fnv64(&self.label())
+        let grants = self
+            .grants
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect::<Vec<_>>()
+            .join("+");
+        let direct: Vec<&str> = self
+            .peers
+            .iter()
+            .filter(|p| !p.rules.is_empty())
+            .map(|p| p.name.as_str())
+            .collect();
+        let full = match (grants.is_empty(), direct.is_empty()) {
+            (false, true) => grants,
+            (false, false) => format!("{grants}+direct({})", direct.join(",")),
+            (true, false) => format!("direct({})", direct.join(",")),
+            (true, true) => self
+                .peers
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+        };
+        fnv64(&full)
     }
 
     pub fn has(&self, rule: &Rule) -> bool {
@@ -153,11 +181,22 @@ impl Tier<'_> {
     }
 
     /// The grants and/or direct-rule provenance: `grant 'family'`,
-    /// `grants 'lan', 'photos'`, `grant 'family', direct rules`, or `direct rules`.
+    /// `grants 'lan', 'photos'`, `grant 'family', direct rules`, `direct rules`,
+    /// or `mixed grants and direct rules` when merged peers hold different grants.
     fn grant_context(&self) -> String {
         let has_direct = self.peers.iter().any(|p| !p.rules.is_empty());
         if self.grants.is_empty() {
             return "direct rules".into();
+        }
+        // Check whether every peer in the tier holds every non-`everyone` grant
+        // listed on the tier; if not, avoid crediting a grant to a peer that
+        // doesn't hold it.
+        let shared_by_all = self
+            .grants
+            .iter()
+            .all(|g| g.everyone || self.peers.iter().all(|p| p.grants.contains(&g.name)));
+        if !shared_by_all {
+            return "mixed grants and direct rules".into();
         }
         let grants = format!(
             "{} {}",
@@ -493,5 +532,58 @@ mod tests {
         assert_eq!(all[0].label(), "personal");
         assert_eq!(all[1].label(), "family");
         assert_eq!(all[2].label(), "direct(dad-phone,mom-phone)");
+    }
+
+    #[test]
+    fn direct_label_truncates_many_peers_while_key_hashes_all_and_context_handles_mixed_grants() {
+        let mut cfg = canonical_config();
+        let base = cfg.peers[2].clone();
+        for name in ["guest-a", "guest-b", "guest-c", "guest-d"] {
+            let mut p = base.clone();
+            p.name = name.into();
+            p.grants.clear();
+            p.rules = vec![Rule::PublicDns];
+            cfg.peers.push(p);
+        }
+        let all = tiers(&cfg);
+        let direct_tier = all
+            .iter()
+            .find(|t| t.peers.iter().any(|p| p.name == "guest-a"))
+            .unwrap();
+        assert_eq!(direct_tier.label(), "direct(guest-a,guest-b +2)");
+        let key_before = direct_tier.key();
+
+        // Changing a truncated peer name keeps the short label but changes the hashed key.
+        cfg.peers.last_mut().unwrap().name = "guest-e".into();
+        let all2 = tiers(&cfg);
+        let direct_tier2 = all2
+            .iter()
+            .find(|t| t.peers.iter().any(|p| p.name == "guest-a"))
+            .unwrap();
+        assert_eq!(direct_tier2.label(), "direct(guest-a,guest-b +2)");
+        assert_ne!(direct_tier2.key(), key_before);
+
+        // Two peers in the same direct tier with different grant sets get a non-misleading context.
+        let mut mixed_cfg = canonical_config();
+        mixed_cfg.peers[2].rules = vec![Rule::PublicDns]; // family + public_dns
+        let mut peer2 = mixed_cfg.peers[2].clone();
+        peer2.name = "dad-phone".into();
+        peer2.grants.clear();
+        peer2.rules = vec![
+            Rule::Service {
+                name: "immich".into(),
+            },
+            Rule::PublicDns,
+        ];
+        mixed_cfg.peers.push(peer2);
+        let mixed_all = tiers(&mixed_cfg);
+        let mixed_tier = mixed_all
+            .iter()
+            .find(|t| t.peers.iter().any(|p| p.name == "dad-phone"))
+            .unwrap();
+        assert_eq!(
+            mixed_tier.context(),
+            "peers 'sister-phone', 'dad-phone' (mixed grants and direct rules)"
+        );
     }
 }
