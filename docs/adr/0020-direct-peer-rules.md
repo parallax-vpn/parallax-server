@@ -38,8 +38,12 @@ variants and validation checks as `Grant.rules`:
 
 ### 2. Tier deduplication by effective rule set
 
-`parallax_core::tier::tiers` groups peers by their canonical effective rule set
-(normalizing rule and port-range order) rather than grant-index lists alone:
+`parallax_core::tier::tiers` preserves ADR 0010 grant-combination grouping for
+peers without direct rules (keeping distinct named grants separate even if they
+currently carry identical rules, so existing grant-only configurations keep
+identical labels and numbering), while grouping peers that have direct
+`peer.rules` by their canonical effective rule set (normalizing rule and
+port-range order):
 
 - Peers with identical copied direct rules share one tier — one firewall chain
   and verdict-map target, one DNS route entry, one proxy entry, and one
@@ -53,7 +57,7 @@ variants and validation checks as `Grant.rules`:
   `direct(laptop,travel-router)`).
 - Per-grant nginx snippets (`nginx/snippets/parallax-<grant>.conf`) check
   `grant.everyone || peer.grants.contains(&grant.name)` directly rather than
-  assuming every peer in a rule-deduplicated tier holds that named grant.
+  assuming every peer in a tier holds that named grant.
 
 ### 3. CLI and GUI operations
 

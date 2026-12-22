@@ -228,13 +228,13 @@ pub fn peer_access(model: &Model<'_>, peer: &Peer) -> PeerAccess {
 
     let reaches: Vec<AccessEntry> = tier
         .map(|t| {
-            // Track provenance for each effective reach: direct rules, attached
-            // grants, and `everyone` grants.
-            let mut sources_by_reach: Vec<(crate::validate::Reach<'_>, Vec<AccessSource>)> =
-                Vec::new();
+            // Track provenance for each effective reach using canonical port
+            // ranges so equivalent host-port spellings (`80/tcp, 81/tcp` vs
+            // `80-81/tcp`) match the tier's retained rule.
+            let mut sources_by_reach: Vec<(ReachKey, Vec<AccessSource>)> = Vec::new();
             for rule in &peer.rules {
                 for r in model.reach_for_rule(t, rule) {
-                    record_reach_source(&mut sources_by_reach, r, AccessSource::Direct);
+                    record_reach_source(&mut sources_by_reach, reach_key(&r), AccessSource::Direct);
                 }
             }
             for g in &cfg.grants {
@@ -252,7 +252,7 @@ pub fn peer_access(model: &Model<'_>, peer: &Peer) -> PeerAccess {
                 if let Some(src) = src {
                     for rule in &g.rules {
                         for r in model.reach_for_rule(t, rule) {
-                            record_reach_source(&mut sources_by_reach, r, src.clone());
+                            record_reach_source(&mut sources_by_reach, reach_key(&r), src.clone());
                         }
                     }
                 }
@@ -262,9 +262,10 @@ pub fn peer_access(model: &Model<'_>, peer: &Peer) -> PeerAccess {
                 .reaches(t)
                 .into_iter()
                 .map(|r| {
+                    let key = reach_key(&r);
                     let sources = sources_by_reach
                         .iter()
-                        .find(|(cand, _)| *cand == r)
+                        .find(|(cand, _)| *cand == key)
                         .map(|(_, srcs)| srcs.clone())
                         .unwrap_or_default();
                     let client_net = r.client_net();
@@ -554,20 +555,24 @@ fn rule_targets(
             },
         )],
         Rule::Host { host, ports } => {
-            let (tid, subtitle) = if ports.is_empty() {
+            let canonical = tier::canonical_ports(ports);
+            let (tid, subtitle) = if canonical.is_empty() {
                 (format!("target:host:{host}"), "all ports".to_string())
             } else {
-                let ports_list = ports
+                let parts: Vec<String> = canonical
                     .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let ports_key = ports
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                (format!("target:host:{host}:{ports_key}"), ports_list)
+                    .map(|(proto, first, last)| {
+                        if first == last {
+                            format!("{first}/{proto}")
+                        } else {
+                            format!("{first}-{last}/{proto}")
+                        }
+                    })
+                    .collect();
+                (
+                    format!("target:host:{host}:{}", parts.join(",")),
+                    parts.join(", "),
+                )
             };
             targets_map
                 .entry(tid.clone())
@@ -646,17 +651,59 @@ fn rule_targets(
     }
 }
 
-fn record_reach_source<'a>(
-    sources_by_reach: &mut Vec<(crate::validate::Reach<'a>, Vec<AccessSource>)>,
-    reach: crate::validate::Reach<'a>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReachKey {
+    Lan {
+        network: String,
+        real: ipnet::Ipv4Net,
+        ports: Option<Vec<(&'static str, u16, u16)>>,
+        proxied: bool,
+    },
+    HomePublic {
+        address: Ipv4Addr,
+        ports: Vec<(&'static str, u16, u16)>,
+        proxied: bool,
+    },
+    Internet,
+}
+
+fn reach_key(r: &crate::validate::Reach<'_>) -> ReachKey {
+    match &r.kind {
+        ReachKind::Lan {
+            network,
+            real,
+            ports,
+            proxied,
+        } => ReachKey::Lan {
+            network: network.name.clone(),
+            real: *real,
+            ports: ports.as_deref().map(tier::canonical_port_ranges),
+            proxied: *proxied,
+        },
+        ReachKind::HomePublic {
+            address,
+            ports,
+            proxied,
+        } => ReachKey::HomePublic {
+            address: *address,
+            ports: tier::canonical_port_ranges(ports),
+            proxied: *proxied,
+        },
+        ReachKind::Internet => ReachKey::Internet,
+    }
+}
+
+fn record_reach_source(
+    sources_by_reach: &mut Vec<(ReachKey, Vec<AccessSource>)>,
+    key: ReachKey,
     src: AccessSource,
 ) {
-    if let Some((_, srcs)) = sources_by_reach.iter_mut().find(|(r, _)| *r == reach) {
+    if let Some((_, srcs)) = sources_by_reach.iter_mut().find(|(k, _)| *k == key) {
         if !srcs.contains(&src) {
             srcs.push(src);
         }
     } else {
-        sources_by_reach.push((reach, vec![src]));
+        sources_by_reach.push((key, vec![src]));
     }
 }
 
@@ -1474,5 +1521,37 @@ mod tests {
         assert_eq!(parsed, cfg);
         let canonical_toml = canonical_config().to_toml().unwrap();
         assert!(!canonical_toml.contains("peer.rules"));
+
+        // Equivalent host-port spellings (`80/tcp,81/tcp` vs `80-81/tcp` and
+        // reordered ports) share one topology target node and preserve reach
+        // provenance for every peer in the deduplicated tier.
+        let mut eq_cfg = canonical_config();
+        eq_cfg.peers[2].grants.clear();
+        eq_cfg.peers[2].rules = vec!["host:192.168.1.9:80/tcp,81/tcp".parse().unwrap()];
+        let mut twin = eq_cfg.peers[2].clone();
+        twin.name = "mom-phone".into();
+        twin.wireguard.as_mut().unwrap().public_key = crate::testing::keypair(44).public;
+        twin.wireguard.as_mut().unwrap().private_key = None;
+        twin.wireguard.as_mut().unwrap().address = Some(Ipv4Addr::new(10, 8, 2, 2));
+        twin.rules = vec!["host:192.168.1.9:80-81/tcp".parse().unwrap()];
+        eq_cfg.peers.push(twin);
+        eq_cfg.grants[0]
+            .rules
+            .push("host:192.168.1.9:81/tcp,80/tcp".parse().unwrap());
+
+        let eq_model = Model::resolve(&eq_cfg, today()).unwrap();
+        let eq_graph = topology(&eq_model);
+        let host_nodes: Vec<_> = eq_graph
+            .targets
+            .iter()
+            .filter(|t| t.kind == TargetKind::Host)
+            .collect();
+        assert_eq!(host_nodes.len(), 1, "{host_nodes:?}");
+        assert_eq!(host_nodes[0].id, "target:host:192.168.1.9:80-81/tcp");
+
+        let eq_access = peer_access_list(&eq_model);
+        let mom = eq_access.iter().find(|p| p.peer == "mom-phone").unwrap();
+        assert_eq!(mom.reaches.len(), 1);
+        assert_eq!(mom.reaches[0].sources, [AccessSource::Direct]);
     }
 }

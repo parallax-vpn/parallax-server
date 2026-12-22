@@ -446,6 +446,16 @@ impl<'a> Before<'a> {
             .is_some_and(|set| set.contains(opening))
     }
 
+    /// `peer` held `opening` in `old` either via a direct rule or via any of
+    /// its grants.
+    fn peer_had_opening(&self, peer: &str, opening: &Opening<'_>) -> bool {
+        self.peer_opened(peer, opening)
+            || self
+                .holdings
+                .get(peer)
+                .is_some_and(|grants| grants.iter().any(|g| self.opened(g, opening)))
+    }
+
     /// The grants of `old` that `grant` of `new` carries on: itself, or
     /// for a grant new by name, any that's gone (a rename).
     fn was<'g>(&'g self, grant: &'g str) -> Vec<&'g str> {
@@ -462,19 +472,23 @@ impl<'a> Before<'a> {
             .is_some_and(|set| set.contains(opening))
     }
 
-    /// `peer` held `opening` through `grant` of `new` before. A peer new
-    /// by name (or renamed) has no before of its own. It counts as having
-    /// held it if a limited peer held it (the caller checks its name gave
-    /// nothing there then, so it gave that peer nothing too), or `grant` is
-    /// for everyone now and was before, held by a peer: adding a peer isn't
-    /// refused for what an `everyone` grant had all along (#85), but giving
-    /// a new peer a grant only the owner held is.
+    /// `peer` held `opening` through `grant` of `new` before (or held the same
+    /// opening as a direct rule before, e.g. when promoting direct rules into a
+    /// new grant). A peer new by name (or renamed) has no before of its own. It
+    /// counts as having held it if a limited peer held it (the caller checks
+    /// its name gave nothing there then, so it gave that peer nothing too), or
+    /// `grant` is for everyone now and was before, held by a peer: adding a
+    /// peer isn't refused for what an `everyone` grant had all along (#85), but
+    /// giving a new peer a grant only the owner held is.
     fn held(&self, peer: &str, grant: &str, opening: &Opening<'_>, everyone: bool) -> bool {
         let was = self.was(grant);
         match self.holdings.get(peer) {
-            Some(grants) => was
-                .into_iter()
-                .any(|g| grants.contains(g) && self.opened(g, opening)),
+            Some(grants) => {
+                self.peer_opened(peer, opening)
+                    || was
+                        .into_iter()
+                        .any(|g| grants.contains(g) && self.opened(g, opening))
+            }
             None => was.into_iter().any(|g| {
                 self.opened(g, opening)
                     && (self.limited.contains(g)
@@ -704,7 +718,7 @@ pub fn check_save(
                 let gave_nothing = broken(opening.name) || at_home_then(opening.name);
                 let held_before = before
                     .as_ref()
-                    .is_some_and(|before| before.peer_opened(peer, opening));
+                    .is_some_and(|before| before.peer_had_opening(peer, opening));
                 !(gave_nothing && held_before)
             }
         })
@@ -1848,5 +1862,41 @@ mod tests {
             &known
         )
         .is_ok());
+
+        // Promoting that same broken direct rule for the same peer preserves
+        // its access and is allowed, while attaching an additional limited peer
+        // that did not hold it is refused.
+        let mut promoted_same = bad.clone();
+        crate::grants::promote_direct_rules(&mut promoted_same, "sister-phone", "nas-all", &[])
+            .unwrap();
+        assert!(check_save(
+            Some(&bad),
+            Some(HOME),
+            &promoted_same,
+            Some(HOME),
+            &FakeResolver::new(),
+            &known
+        )
+        .is_ok());
+
+        let mut bad_with_limited = bad.clone();
+        bad_with_limited.peers[1].grants = vec!["family".into()];
+        let mut promoted_extra = bad_with_limited.clone();
+        crate::grants::promote_direct_rules(
+            &mut promoted_extra,
+            "sister-phone",
+            "nas-all",
+            &["laptop".into()],
+        )
+        .unwrap();
+        assert!(check_save(
+            Some(&bad_with_limited),
+            Some(HOME),
+            &promoted_extra,
+            Some(HOME),
+            &FakeResolver::new(),
+            &known
+        )
+        .is_err());
     }
 }

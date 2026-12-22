@@ -166,6 +166,13 @@ fn validate_json(what: &str, json: &str) -> Result<()> {
             "{what} payload exceeds {MAX_JSON_BYTES} bytes"
         )));
     }
+    let parsed: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| Error::Invalid(format!("{what} payload is not valid JSON: {e}")))?;
+    if !parsed.is_object() {
+        return Err(Error::Invalid(format!(
+            "{what} payload must be a JSON object"
+        )));
+    }
     Ok(())
 }
 
@@ -181,57 +188,63 @@ impl GuiWorkspaceStore {
     /// ordered by peer name.
     pub async fn peer_meta(&self) -> Result<Vec<PeerMeta>> {
         let conn = self.connect().await?;
-        let mut by_peer: BTreeMap<String, PeerMeta> = BTreeMap::new();
+        conn.execute("BEGIN", ()).await?;
+        let res = async {
+            let mut by_peer: BTreeMap<String, PeerMeta> = BTreeMap::new();
 
-        let mut meta_rows = conn
-            .query(
-                "SELECT p.name, m.color
-                 FROM gui_peer_meta m
-                 JOIN peers p ON p.id = m.peer_id
-                 WHERE m.color IS NOT NULL
-                 ORDER BY p.name ASC",
-                (),
-            )
-            .await?;
-        while let Some(row) = meta_rows.next().await? {
-            let peer: String = row.get(0)?;
-            let color: Option<String> = row.get(1)?;
-            by_peer.insert(
-                peer.clone(),
-                PeerMeta {
-                    peer,
-                    color,
-                    tags: Vec::new(),
-                },
-            );
+            let mut meta_rows = conn
+                .query(
+                    "SELECT p.name, m.color
+                     FROM gui_peer_meta m
+                     JOIN peers p ON p.id = m.peer_id
+                     WHERE m.color IS NOT NULL
+                     ORDER BY p.name ASC",
+                    (),
+                )
+                .await?;
+            while let Some(row) = meta_rows.next().await? {
+                let peer: String = row.get(0)?;
+                let color: Option<String> = row.get(1)?;
+                by_peer.insert(
+                    peer.clone(),
+                    PeerMeta {
+                        peer,
+                        color,
+                        tags: Vec::new(),
+                    },
+                );
+            }
+            drop(meta_rows);
+
+            let mut tag_rows = conn
+                .query(
+                    "SELECT p.name, t.tag
+                     FROM gui_peer_tags t
+                     JOIN peers p ON p.id = t.peer_id
+                     ORDER BY p.name ASC, t.position ASC",
+                    (),
+                )
+                .await?;
+            while let Some(row) = tag_rows.next().await? {
+                let peer: String = row.get(0)?;
+                let tag: String = row.get(1)?;
+                by_peer
+                    .entry(peer.clone())
+                    .or_insert_with(|| PeerMeta {
+                        peer,
+                        color: None,
+                        tags: Vec::new(),
+                    })
+                    .tags
+                    .push(tag);
+            }
+            drop(tag_rows);
+
+            Ok(by_peer.into_values().collect())
         }
-        drop(meta_rows);
-
-        let mut tag_rows = conn
-            .query(
-                "SELECT p.name, t.tag
-                 FROM gui_peer_tags t
-                 JOIN peers p ON p.id = t.peer_id
-                 ORDER BY p.name ASC, t.position ASC",
-                (),
-            )
-            .await?;
-        while let Some(row) = tag_rows.next().await? {
-            let peer: String = row.get(0)?;
-            let tag: String = row.get(1)?;
-            by_peer
-                .entry(peer.clone())
-                .or_insert_with(|| PeerMeta {
-                    peer,
-                    color: None,
-                    tags: Vec::new(),
-                })
-                .tags
-                .push(tag);
-        }
-        drop(tag_rows);
-
-        Ok(by_peer.into_values().collect())
+        .await;
+        let _ = conn.execute("COMMIT", ()).await;
+        res
     }
 
     /// Atomically replace `peer_name`'s GUI color and tag list.
@@ -536,7 +549,11 @@ mod tests {
             ]
         );
 
-        // Saved views CRUD (upsert updates in place, keeps created_at).
+        // Saved views CRUD (rejects malformed/non-object JSON; upsert updates
+        // in place and keeps created_at).
+        assert!(ws.upsert_view("Bad", "", 100).await.is_err());
+        assert!(ws.upsert_view("Bad", "{not json", 100).await.is_err());
+        assert!(ws.upsert_view("Bad", "[]", 100).await.is_err());
         let v1 = ws
             .upsert_view("Family", r#"{"tags":["family"]}"#, 100)
             .await
@@ -551,6 +568,10 @@ mod tests {
         assert_eq!(ws.list_views().await.unwrap(), vec![v1_upd.clone()]);
 
         // Saved layouts CRUD.
+        assert!(ws
+            .upsert_layout("Bad", LayoutOrientation::Vertical, "123", 300)
+            .await
+            .is_err());
         let l1 = ws
             .upsert_layout(
                 "Desk",

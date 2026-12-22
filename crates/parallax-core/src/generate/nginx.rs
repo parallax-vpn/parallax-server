@@ -182,14 +182,20 @@ mod tests {
     fn per_grant_snippet_excludes_direct_rule_peers_in_shared_tier() {
         let mut cfg = canonical_config();
         cfg.services[0].nginx_vhost = true;
-        // Add a peer whose direct rule matches `family`'s rule exactly so both
+        // Give sister-phone a direct rule too, and give dad-phone the exact same
+        // combined rules purely as direct rules (without grant `family`), so both
         // peers collapse into one rule-deduplicated Tier.
+        let extra = Rule::PublicDns;
+        cfg.peers[2].rules.push(extra.clone());
         let mut direct_peer = cfg.peers[2].clone();
         direct_peer.name = "dad-phone".into();
         direct_peer.grants.clear();
-        direct_peer.rules = vec![Rule::Service {
-            name: "immich".into(),
-        }];
+        direct_peer.rules = vec![
+            Rule::Service {
+                name: "immich".into(),
+            },
+            extra,
+        ];
         let wg = direct_peer.wireguard.as_mut().unwrap();
         wg.public_key = keypair(42).public;
         wg.private_key = None;

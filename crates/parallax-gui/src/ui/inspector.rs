@@ -284,6 +284,13 @@ pub fn InspectorDrawer(
                                 if let Some(real) = &r.real {
                                     div { class: "text-xs tabular-mono text-px-muted break-all", "↳ real {real}" }
                                 }
+                                if !r.sources.is_empty() {
+                                    div { class: "flex flex-wrap gap-1 pt-0.5",
+                                        for src in &r.sources {
+                                            span { class: "text-[10.5px] px-1.5 py-0.5 rounded bg-px-surface border border-px-border text-px-muted", "{src}" }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

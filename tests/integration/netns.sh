@@ -1412,6 +1412,7 @@ rules = [{ kind = "host", host = "192.168.1.5", ports = ["8080/tcp"] }]\
         || fail "(s2) guest reached immich with no grants or rules"
     g peer rules guest add host:192.168.1.5:8080/tcp
     [ "$(web $GUEST)" = home-other ] || fail "(s2) direct-only guest -> 8080"
+    [ "$(web $FRIEND)" = BLOCKED ] || fail "(s2) friend reached guest's direct rule before promote"
     [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] \
         || fail "(s2) direct-only guest reached ungranted immich"
     [ "$(curl_as $GUEST http://198.18.1.1:9090/)" = BLOCKED ] \
@@ -1422,6 +1423,7 @@ rules = [{ kind = "host", host = "192.168.1.5", ports = ["8080/tcp"] }]\
     g grant remove direct-web --force
     g peer grants guest set family
     [ "$(web $GUEST)" = BLOCKED ] || fail "(s2) guest kept promoted grant after remove"
+    [ "$(web $FRIEND)" = BLOCKED ] || fail "(s2) friend kept promoted grant after remove"
     [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] \
         || fail "(s2) guest lost family after restore"
     pass "(s2) direct-only peer rules enforce host:port isolation and promote seamlessly to a shared grant"
