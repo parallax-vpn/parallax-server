@@ -516,6 +516,37 @@ pub fn topology(model: &Model<'_>) -> TopologyGraph {
     }
 }
 
+/// Canonical topology target ID for a single [`Rule`] (shared between
+/// [`topology`] graph generation and the GUI unwire endpoint).
+pub fn rule_target_id(rule: &Rule) -> String {
+    match rule {
+        Rule::AllNetworks => "target:all_networks".into(),
+        Rule::Network { name } => format!("target:network:{name}"),
+        Rule::Service { name } => format!("target:service:{name}"),
+        Rule::Host { host, ports } => {
+            let canonical = tier::canonical_ports(ports);
+            if canonical.is_empty() {
+                format!("target:host:{host}")
+            } else {
+                let parts: Vec<String> = canonical
+                    .iter()
+                    .map(|(proto, first, last)| {
+                        if first == last {
+                            format!("{first}/{proto}")
+                        } else {
+                            format!("{first}-{last}/{proto}")
+                        }
+                    })
+                    .collect();
+                format!("target:host:{host}:{}", parts.join(","))
+            }
+        }
+        Rule::Internet => "target:internet".into(),
+        Rule::PublicDns => "target:public_dns".into(),
+        Rule::Gui => "target:gui".into(),
+    }
+}
+
 fn rule_targets(
     model: &Model<'_>,
     rule: &Rule,

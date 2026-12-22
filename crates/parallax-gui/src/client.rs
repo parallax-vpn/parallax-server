@@ -64,10 +64,18 @@ pub async fn post_no_body_json<T: DeserializeOwned>(url: &str) -> Result<T, ApiE
     send_json::<(), T>("POST", url, None).await
 }
 
+pub async fn delete_empty(url: &str) -> Result<(), ApiError> {
+    send_empty("DELETE", url).await
+}
+
 pub async fn post_empty(url: &str) -> Result<(), ApiError> {
+    send_empty("POST", url).await
+}
+
+async fn send_empty(method: &str, url: &str) -> Result<(), ApiError> {
     let window = web_sys::window().ok_or_else(|| net_err("browser window unavailable"))?;
     let opts = RequestInit::new();
-    opts.set_method("POST");
+    opts.set_method(method);
     opts.set_mode(RequestMode::SameOrigin);
     opts.set_credentials(RequestCredentials::SameOrigin);
 
@@ -76,7 +84,7 @@ pub async fn post_empty(url: &str) -> Result<(), ApiError> {
     opts.set_headers(&headers);
 
     let req = Request::new_with_str_and_init(url, &opts)
-        .map_err(|_| net_err("building POST request failed"))?;
+        .map_err(|_| net_err(format!("building {method} request failed")))?;
     let resp_val = JsFuture::from(window.fetch_with_request(&req))
         .await
         .map_err(|_| {
@@ -601,4 +609,33 @@ pub fn measure_split_extent(split_id: u64, vertical: bool) -> Option<f64> {
         f64::from(el.client_width())
     };
     (size > 1.0).then_some(size)
+}
+
+/// Return `(left, top, width, height)` in viewport coordinates for an element by `id`.
+pub fn measure_element_rect_by_id(id: &str) -> Option<(f64, f64, f64, f64)> {
+    let el = web_sys::window()?.document()?.get_element_by_id(id)?;
+    let rect = el.get_bounding_client_rect();
+    let w = rect.width();
+    let h = rect.height();
+    (w > 1.0 && h > 1.0).then_some((rect.left(), rect.top(), w, h))
+}
+
+/// True when keyboard focus is currently inside a text input, textarea, select,
+/// or contenteditable element so canvas shortcuts don't hijack typing.
+pub fn is_text_input_focused() -> bool {
+    let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+    else {
+        return false;
+    };
+    let tag = el.tag_name();
+    if tag.eq_ignore_ascii_case("INPUT")
+        || tag.eq_ignore_ascii_case("TEXTAREA")
+        || tag.eq_ignore_ascii_case("SELECT")
+    {
+        return true;
+    }
+    el.get_attribute("contenteditable")
+        .is_some_and(|v| v != "false")
 }

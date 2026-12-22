@@ -7,6 +7,7 @@ pub mod mutate;
 pub(crate) mod pages;
 pub(crate) mod security;
 pub(crate) mod snapshot;
+pub(crate) mod topology;
 
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::middleware;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -27,6 +28,7 @@ use parallax_core::logging::Record;
 use parallax_core::names::Resolved;
 use parallax_core::Config;
 use parallax_store::gui_auth::GuiAuthStore;
+use parallax_store::gui_workspace::GuiWorkspaceStore;
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
 use tower_service::Service as _;
@@ -147,6 +149,7 @@ pub trait GuiBackend: Send + Sync + std::fmt::Debug {
 #[derive(Clone)]
 pub struct GuiState {
     pub auth: GuiAuthStore,
+    pub workspace: GuiWorkspaceStore,
     pub backend: Arc<dyn GuiBackend>,
     pub listen_label: String,
     pub listen_is_loopback: bool,
@@ -161,6 +164,7 @@ impl GuiState {
     /// limits, and login backoff.
     pub fn new(
         auth: GuiAuthStore,
+        workspace: GuiWorkspaceStore,
         backend: Arc<dyn GuiBackend>,
         listen_label: String,
         listen_is_loopback: bool,
@@ -168,6 +172,7 @@ impl GuiState {
     ) -> Self {
         Self {
             auth,
+            workspace,
             backend,
             listen_label,
             listen_is_loopback,
@@ -250,6 +255,53 @@ pub fn router(state: GuiState) -> Router {
         .route("/api/logs", get(logs::api_logs))
         .route("/api/events", get(events::api_events))
         .route("/api/apply", post(mutate::api_apply))
+        .route("/api/workspace", get(topology::api_workspace))
+        .route("/api/peers/meta", post(topology::api_set_peer_meta))
+        .route("/api/peers/meta/bulk", post(topology::api_bulk_peer_meta))
+        .route(
+            "/api/workspace/views",
+            get(topology::api_list_views).post(topology::api_upsert_view),
+        )
+        .route(
+            "/api/workspace/views/{id}",
+            delete(topology::api_delete_view),
+        )
+        .route(
+            "/api/workspace/layouts",
+            get(topology::api_list_layouts).post(topology::api_upsert_layout),
+        )
+        .route(
+            "/api/workspace/layouts/{id}",
+            delete(topology::api_delete_layout),
+        )
+        .route("/api/topology/wire/plan", post(topology::api_wire_plan))
+        .route("/api/topology/wire", post(topology::api_wire_save))
+        .route("/api/topology/unwire/plan", post(topology::api_unwire_plan))
+        .route("/api/topology/unwire", post(topology::api_unwire_save))
+        .route(
+            "/api/peers/access/copy/plan",
+            post(topology::api_copy_access_plan),
+        )
+        .route(
+            "/api/peers/access/copy",
+            post(topology::api_copy_access_save),
+        )
+        .route(
+            "/api/peers/rules/promote/plan",
+            post(topology::api_promote_rules_plan),
+        )
+        .route(
+            "/api/peers/rules/promote",
+            post(topology::api_promote_rules_save),
+        )
+        .route(
+            "/api/peers/grants/attach/plan",
+            post(topology::api_attach_grant_peers_plan),
+        )
+        .route(
+            "/api/peers/grants/attach",
+            post(topology::api_attach_grant_peers_save),
+        )
         .layer(middleware::from_fn_with_state(
             csrf_state,
             security::csrf_middleware,
@@ -534,6 +586,7 @@ mod tests {
         let backend = Arc::new(FakeBackend::new(cfg, 7));
         let state = GuiState::new(
             store.gui_auth(),
+            store.gui_workspace(),
             backend.clone(),
             "127.0.0.1:20568".into(),
             true,
@@ -770,7 +823,7 @@ mod tests {
             "{html}"
         );
         assert!(html.contains("sister-phone"), "{html}");
-        assert!(html.contains("Topology stages"), "{html}");
+        assert!(html.contains("Topology controls"), "{html}");
         assert!(
             !html.contains("What can this peer reach?"),
             "inspector must not auto-open on topology load"
@@ -1507,6 +1560,7 @@ mod tests {
         store.save(&cfg).await.unwrap();
         GuiState::new(
             store.gui_auth(),
+            store.gui_workspace(),
             Arc::new(FakeBackend::new(cfg, 1)),
             "127.0.0.1:0".into(),
             true,
@@ -1624,6 +1678,710 @@ mod tests {
         assert!(
             matches!(res, Ok(0) | Err(_)),
             "expected EOF/error on aborted connection, got {res:?}"
+        );
+    }
+
+    async fn authed_test_app(
+        prefix: &str,
+        cfg: Config,
+        revision: u64,
+    ) -> (TempDir, Router, String) {
+        let dir = TempDir::new_in(&std::env::temp_dir(), prefix).unwrap();
+        let db_path = dir.path().join("parallax.db");
+        let token_path = dir.path().join("gui-setup.token");
+        let mut store = Store::create(&db_path).await.unwrap();
+        store.save(&cfg).await.unwrap();
+        let setup_token = Arc::new(SetupToken::new(Some(token_path.clone())));
+        setup_token.ensure().unwrap();
+        let tok = setup_token.expose_for_test().unwrap();
+        let state = GuiState::new(
+            store.gui_auth(),
+            store.gui_workspace(),
+            Arc::new(FakeBackend::new(cfg, revision)),
+            "127.0.0.1:20568".into(),
+            true,
+            setup_token,
+        );
+        let mut app = router(state);
+        let (st, hdrs, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/setup")
+                .header(CONTENT_TYPE, "application/json")
+                .header(HOST, "127.0.0.1:20568")
+                .header(ORIGIN, "http://127.0.0.1:20568")
+                .body(Body::from(format!(
+                    r#"{{"password":"super-secret-password","setup_token":"{tok}"}}"#
+                )))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let cookie = hdrs
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        (dir, app, cookie)
+    }
+
+    #[tokio::test]
+    async fn topology_workspace_meta_views_and_layouts_endpoints() {
+        use crate::types::{PeerMetaMap, SavedLayoutDto, SavedViewDto, TopologyWorkspaceDto};
+
+        let (_dir, mut app, cookie) =
+            authed_test_app("parallax-gui-ws-api", canonical_config(), 3).await;
+
+        // 401 unauthenticated across every workspace endpoint.
+        for (method, uri, body) in [
+            ("GET", "/api/workspace", ""),
+            ("GET", "/api/workspace/views", ""),
+            ("GET", "/api/workspace/layouts", ""),
+            (
+                "POST",
+                "/api/peers/meta",
+                r#"{"peer":"laptop","color":"sky","tags":[]}"#,
+            ),
+            (
+                "POST",
+                "/api/peers/meta/bulk",
+                r#"{"peers":["laptop"],"color":"sky"}"#,
+            ),
+            (
+                "POST",
+                "/api/workspace/views",
+                r#"{"name":"v","filter":{}}"#,
+            ),
+            ("DELETE", "/api/workspace/views/1", ""),
+            (
+                "POST",
+                "/api/workspace/layouts",
+                r#"{"name":"l","orientation":"horizontal","positions":{}}"#,
+            ),
+            ("DELETE", "/api/workspace/layouts/1", ""),
+        ] {
+            let (st, _, _) = call(
+                &mut app,
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+
+        // 403 cross-origin CSRF on mutating routes (POST and DELETE).
+        for (method, uri, body) in [
+            (
+                "POST",
+                "/api/peers/meta",
+                r#"{"peer":"laptop","color":"sky","tags":[]}"#,
+            ),
+            (
+                "POST",
+                "/api/peers/meta/bulk",
+                r#"{"peers":["laptop"],"color":"sky"}"#,
+            ),
+            (
+                "POST",
+                "/api/workspace/views",
+                r#"{"name":"v","filter":{}}"#,
+            ),
+            ("DELETE", "/api/workspace/views/1", ""),
+            (
+                "POST",
+                "/api/workspace/layouts",
+                r#"{"name":"l","orientation":"horizontal","positions":{}}"#,
+            ),
+            ("DELETE", "/api/workspace/layouts/1", ""),
+        ] {
+            let (st, _, _) = call(
+                &mut app,
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(COOKIE, &cookie)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(HOST, "127.0.0.1:20568")
+                    .header(ORIGIN, "https://evil.example")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "CSRF {method} {uri}");
+        }
+
+        // Unknown JSON fields rejected by serde(deny_unknown_fields).
+        for (uri, body) in [
+            (
+                "/api/peers/meta",
+                r#"{"peer":"laptop","color":"sky","tags":[],"extra":1}"#,
+            ),
+            (
+                "/api/peers/meta/bulk",
+                r#"{"peers":["laptop"],"bogus":true}"#,
+            ),
+            (
+                "/api/workspace/views",
+                r#"{"name":"v","filter":{},"extra":1}"#,
+            ),
+            (
+                "/api/workspace/layouts",
+                r#"{"name":"l","orientation":"vertical","positions":{},"extra":1}"#,
+            ),
+        ] {
+            let (st, _, _) = call(
+                &mut app,
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(COOKIE, &cookie)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "unknown field {uri}");
+        }
+
+        // Peer meta: 400 invalid color/tag, 404 missing peer, 200 happy path.
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/peers/meta")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"peer":"laptop","color":"neon","tags":[]}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/peers/meta")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"peer":"ghost","color":"sky","tags":[]}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/peers/meta")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"peer":"laptop","color":"sky","tags":["personal","work"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let meta: PeerMetaMap = serde_json::from_str(&body).unwrap();
+        assert_eq!(meta["laptop"].color.as_deref(), Some("sky"));
+        assert_eq!(meta["laptop"].tags, vec!["personal", "work"]);
+
+        // Bulk peer meta: 400 empty, 404 unknown peer, 200 multi-peer update.
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/peers/meta/bulk")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"peers":[]}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/peers/meta/bulk")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"peers":["laptop","ghost"],"color":"rose","add_tags":["vip"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/peers/meta/bulk")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"peers":["laptop","sister-phone"],"color":"rose","add_tags":["family"],"remove_tags":["work"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let meta: PeerMetaMap = serde_json::from_str(&body).unwrap();
+        assert_eq!(meta["laptop"].color.as_deref(), Some("rose"));
+        assert_eq!(meta["laptop"].tags, vec!["personal", "family"]);
+        assert_eq!(meta["sister-phone"].color.as_deref(), Some("rose"));
+        assert_eq!(meta["sister-phone"].tags, vec!["family"]);
+
+        // Saved views CRUD: 400 non-object filter, 200 upsert, 404 missing delete.
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/workspace/views")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"Bad","filter":[1,2]}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/workspace/views")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"name":"Family","filter":{"tags":["family"]}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let view: SavedViewDto = serde_json::from_str(&body).unwrap();
+        assert_eq!(view.name, "Family");
+
+        // Saved layouts CRUD: 400 bad orientation, 200 upsert, GET /api/workspace sees all.
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/workspace/layouts")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"name":"Bad","orientation":"diagonal","positions":{}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/workspace/layouts")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"name":"Desk","orientation":"vertical","positions":{"peer:laptop":[20,40]}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let layout: SavedLayoutDto = serde_json::from_str(&body).unwrap();
+        assert_eq!(layout.orientation, "vertical");
+
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .uri("/api/workspace")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let ws: TopologyWorkspaceDto = serde_json::from_str(&body).unwrap();
+        assert_eq!(ws.views.len(), 1);
+        assert_eq!(ws.layouts.len(), 1);
+        assert_eq!(ws.peer_meta.len(), 2);
+
+        // Delete views & layouts, then confirm second delete returns 404.
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/workspace/views/{}", view.id))
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/workspace/views/{}", view.id))
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/workspace/layouts/{}", layout.id))
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NO_CONTENT);
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/workspace/layouts/{}", layout.id))
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn topology_policy_mutations_plan_save_blast_radius_and_errors() {
+        use crate::types::TopologyPlanResponse;
+
+        let mut cfg = canonical_config();
+        // Enable tunnel GUI + explicit gui rule on `personal` so we also verify
+        // lockout warnings survive through topology unwire plans.
+        cfg.server.gui.enabled = true;
+        cfg.server.gui.listen = Ipv4Addr::new(10, 8, 0, 1);
+        cfg.grants[0].rules.push(Rule::Gui);
+
+        let (_dir, mut app, cookie) = authed_test_app("parallax-gui-topo-mut", cfg, 10).await;
+
+        // 401 unauthenticated and 403 CSRF on mutation routes.
+        for uri in [
+            "/api/topology/wire/plan",
+            "/api/topology/wire",
+            "/api/topology/unwire/plan",
+            "/api/topology/unwire",
+            "/api/peers/access/copy/plan",
+            "/api/peers/access/copy",
+            "/api/peers/rules/promote/plan",
+            "/api/peers/rules/promote",
+            "/api/peers/grants/attach/plan",
+            "/api/peers/grants/attach",
+        ] {
+            let (st, _, _) = call(
+                &mut app,
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await;
+            assert!(
+                st == StatusCode::UNAUTHORIZED || st == StatusCode::UNPROCESSABLE_ENTITY,
+                "unauth {uri}: got {st}"
+            );
+            let (st, _, _) = call(
+                &mut app,
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(COOKIE, &cookie)
+                    .header(CONTENT_TYPE, "application/json")
+                    .header(HOST, "127.0.0.1:20568")
+                    .header(ORIGIN, "https://evil.example")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "CSRF {uri}");
+        }
+
+        // Unknown JSON field rejected.
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/topology/wire/plan")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"revision":10,"from":{"kind":"peer","name":"sister-phone"},"to":{"kind":"public_dns"},"extra":1}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 409 stale revision conflict.
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/topology/wire/plan")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"revision":9,"from":{"kind":"peer","name":"sister-phone"},"to":{"kind":"public_dns"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        let err: ErrorReply = serde_json::from_str(&body).unwrap();
+        assert_eq!(err.current_revision, Some(10));
+
+        // 404 missing peer / grant / network / service.
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/topology/wire/plan")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"revision":10,"from":{"kind":"peer","name":"ghost"},"to":{"kind":"public_dns"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/topology/wire/plan")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"revision":10,"from":{"kind":"peer","name":"sister-phone"},"to":{"kind":"service","name":"missing"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // 400 invalid host / grant->grant wire.
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/topology/wire/plan")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"revision":10,"from":{"kind":"grant","name":"family"},"to":{"kind":"grant","name":"personal"}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 1. Direct host:ports wire on `sister-phone` -> plan + save (rev 10 -> 11).
+        let wire_host = r#"{"revision":10,"from":{"kind":"peer","name":"sister-phone"},"to":{"kind":"host","host":"192.168.1.9","ports":["445/tcp"]}}"#;
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/topology/wire/plan")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(wire_host))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let plan: TopologyPlanResponse = serde_json::from_str(&body).unwrap();
+        assert!(plan.plan.valid, "{:?}", plan.plan.errors);
+        assert!(plan.plan.has_changes);
+        assert_eq!(plan.affected_peers, vec!["sister-phone"]);
+
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/topology/wire")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(wire_host))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let saved: SaveApplyResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(saved.revision, 11);
+
+        // 2. Shared-grant wire reports blast-radius across all holders (`router`, `laptop`).
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/topology/wire/plan")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"revision":11,"from":{"kind":"grant","name":"personal"},"to":{"kind":"host","host":"192.168.1.50","ports":["8080/tcp"]}}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let plan: TopologyPlanResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(plan.affected_peers, vec!["router", "laptop"]);
+
+        // 3. Removing `target:gui` from `personal` triggers GUI self-lockout warning!
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/topology/unwire/plan")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"revision":11,"from":"grant:personal","to":"target:gui"}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let plan: TopologyPlanResponse = serde_json::from_str(&body).unwrap();
+        assert!(
+            !plan.plan.lockout_warnings.is_empty(),
+            "expected GUI self-lockout warning when removing last gui rule"
+        );
+        assert_eq!(plan.affected_peers, vec!["router", "laptop"]);
+
+        // 4. Copy direct rules from `sister-phone` -> `laptop` (rev 11 -> 12).
+        let copy_req = r#"{"revision":11,"from_peer":"sister-phone","to_peer":"laptop","copy_grants":false,"copy_rules":true}"#;
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/peers/access/copy")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(copy_req))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<SaveApplyResponse>(&body)
+                .unwrap()
+                .revision,
+            12
+        );
+
+        // 5. Promote `sister-phone`'s direct rules into shared grant `nas-smb` and attach `router` (rev 12 -> 13).
+        let promote_req = r#"{"revision":12,"peer":"sister-phone","grant_name":"nas-smb","also_attach":["router"]}"#;
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/peers/rules/promote/plan")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(promote_req))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let plan: TopologyPlanResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(plan.affected_peers, vec!["sister-phone", "router"]);
+
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/peers/rules/promote")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(promote_req))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<SaveApplyResponse>(&body)
+                .unwrap()
+                .revision,
+            13
+        );
+
+        // 6. Bulk attach `nas-smb` to `laptop` (rev 13 -> 14), then unwire `laptop`'s direct rule (rev 14 -> 15).
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/peers/grants/attach")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"revision":13,"grant":"nas-smb","peers":["laptop"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<SaveApplyResponse>(&body)
+                .unwrap()
+                .revision,
+            14
+        );
+
+        let (st, _, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/topology/unwire")
+                .header(COOKIE, &cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"revision":14,"from":"peer:laptop","to":"target:host:192.168.1.9:445/tcp"}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<SaveApplyResponse>(&body)
+                .unwrap()
+                .revision,
+            15
         );
     }
 }

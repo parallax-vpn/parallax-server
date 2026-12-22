@@ -403,6 +403,26 @@ pub fn AppShell(
     #[cfg(feature = "web")]
     let mut last_active_tabs = use_signal(Vec::<TabId>::new);
 
+    use_context_provider(|| {
+        super::topology::SnapshotRefresh(Callback::new(move |()| {
+            #[cfg(feature = "web")]
+            {
+                let req_id = (*snap_req_seq.peek()).wrapping_add(1);
+                snap_req_seq.set(req_id);
+                spawn(async move {
+                    match crate::client::get_json::<DashboardSnapshot>("/api/snapshot").await {
+                        Ok(snap) => {
+                            if *snap_req_seq.peek() == req_id {
+                                snapshot.set(Some(snap));
+                            }
+                        }
+                        Err(e) => error_banner.set(Some(e.message)),
+                    }
+                });
+            }
+        }))
+    });
+
     use_context_provider(|| super::settings::AccountSync {
         on_password_changed: Callback::new(move |()| {
             let next_rev = sessions_rev.peek().wrapping_add(1);
@@ -1567,7 +1587,7 @@ pub fn AppShell(
             let show_drawer = is_inspector_open
                 && insp_tab
                     .as_ref()
-                    .is_some_and(|t| matches!(t.view, NavView::Topology | NavView::Peers))
+                    .is_some_and(|t| matches!(t.view, NavView::Peers))
                 && (active_sel_node.is_some() || active_sel_peer.is_some());
 
             let rev_text = snap_opt
@@ -2873,7 +2893,7 @@ fn PaneLeafView(
     let owns_inspector = host.panes.read().contains(&pane_id);
     let selection = active_tab
         .as_ref()
-        .filter(|t| matches!(t.view, NavView::Topology | NavView::Peers))
+        .filter(|t| matches!(t.view, NavView::Peers))
         .map(|t| (t.selected_node.clone(), t.selected_peer.clone()))
         .filter(|(n, p)| n.is_some() || p.is_some());
     let inspector_here = owns_inspector && selection.is_some();
@@ -3137,11 +3157,10 @@ fn PaneViewBody(
         }
         NavView::Topology => rsx! {
             TopologyPanel {
-                topology: snap.topology.clone(),
+                snap,
                 selected_node: tab.selected_node.clone(),
-                inspector_open,
                 on_select: move |id| on_select_node.call((pane_id, id)),
-                on_open_inspector: move |_| on_open_inspector.call(pane_id),
+                on_jump_logs: move |peer| on_open_logs.call(Some(peer)),
             }
         },
         NavView::Peers => rsx! {
